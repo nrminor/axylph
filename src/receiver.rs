@@ -1,6 +1,6 @@
 use std::{
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use arrow_array::BinaryArray;
@@ -9,6 +9,7 @@ use arrow_flight::{
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
     decode::FlightRecordBatchStream,
     error::FlightError,
+    flight_descriptor::DescriptorType,
     flight_service_server::{FlightService, FlightServiceServer},
 };
 use arrow_ipc::MessageHeader;
@@ -24,7 +25,9 @@ use tokio::{
 };
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{Error, Limits, Observation, ProcessedCheckpoint, Progress, SessionState, protocol};
+use crate::{
+    Error, IngestionId, Limits, Observation, ProcessedCheckpoint, Progress, SessionState, protocol,
+};
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
@@ -71,6 +74,7 @@ pub struct IngestionStatus {
 
 /// Shared scientific state and admission bookkeeping for a receiver.
 pub struct Ingestion {
+    identity: OnceLock<Result<IngestionId, getrandom::Error>>,
     upload: Arc<Semaphore>,
     state: Mutex<SketchState>,
     // Held before submission and throughout each blocking ingestion job, even
@@ -108,6 +112,18 @@ pub struct ProfileCapture {
 }
 
 impl Ingestion {
+    fn identity(&self) -> Result<IngestionId, Error> {
+        let result = self.identity.get_or_init(|| {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes)?;
+            Ok(IngestionId(bytes))
+        });
+        result
+            .as_ref()
+            .copied()
+            .map_err(|error| Error::IngestionIdentity(*error))
+    }
+
     fn check_open(&self) -> Result<(), Status> {
         if self.closed.borrow().is_some() {
             return Err(Status::unavailable("session read admission is closed"));
@@ -258,6 +274,27 @@ impl SketchState {
 }
 
 impl Receiver {
+    /// Return the stable identity shared by this receiver's clones.
+    ///
+    /// Identity is not authentication and remains available after closure.
+    ///
+    /// ```
+    /// # use axylph::{Error, Limits, Receiver};
+    /// # use sylph::read_sketch::{ReadSketcher, SketchParams};
+    /// # fn main() -> Result<(), Error> {
+    /// let sketcher = ReadSketcher::new(SketchParams::default(), "sample".into(), None)?;
+    /// let receiver = Receiver::new(Limits::default(), sketcher);
+    /// assert_eq!(receiver.ingestion_id()?, receiver.clone().ingestion_id()?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns the memoized random-source error if identity generation fails.
+    pub fn ingestion_id(&self) -> Result<IngestionId, Error> {
+        self.ingestion.identity()
+    }
+
     /// Read a coherent checkpoint and recorded failure without copying the sketch.
     /// The owned metadata retains no scientific profile rows and does not keep
     /// the ingestion lock held. Reading it does not schedule computation.
@@ -301,6 +338,7 @@ impl Receiver {
         let observation = Arc::new(Observation::default());
         let observations = watch::channel(observation).0;
         let ingestion = Arc::new(Ingestion {
+            identity: OnceLock::new(),
             upload,
             state,
             work,
@@ -349,8 +387,9 @@ fn validate_message(
     data: &FlightData,
     seen_schema: &mut bool,
     limits: Limits,
+    ingestion: &Ingestion,
 ) -> Result<(), Status> {
-    if !data.app_metadata.is_empty() || data.flight_descriptor.is_some() {
+    if !data.app_metadata.is_empty() {
         return Err(Status::invalid_argument(
             "unexpected Flight metadata or descriptor",
         ));
@@ -369,9 +408,26 @@ fn validate_message(
                     "expected the axylph version 0 read schema",
                 ));
             }
+            if let Some(descriptor) = &data.flight_descriptor {
+                if descriptor.r#type != i32::from(DescriptorType::Cmd)
+                    || !descriptor.path.is_empty()
+                    || descriptor.cmd.len() != 16
+                {
+                    return Err(Status::invalid_argument("invalid ingestion descriptor"));
+                }
+                let identity = ingestion
+                    .identity()
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                if descriptor.cmd.as_ref() != identity.0 {
+                    return Err(Status::failed_precondition("ingestion identity mismatch"));
+                }
+            }
             *seen_schema = true;
         }
         MessageHeader::RecordBatch => {
+            if data.flight_descriptor.is_some() {
+                return Err(Status::invalid_argument("unexpected Flight descriptor"));
+            }
             if !*seen_schema {
                 return Err(Status::invalid_argument("missing schema before batch"));
             }
@@ -446,6 +502,7 @@ impl FlightService for Receiver {
                 .map_err(|_| Status::resource_exhausted("another upload is active"))?,
         );
         let ingestion = Arc::clone(&self.ingestion);
+        let validation_ingestion = Arc::clone(&ingestion);
         let check_permit = Arc::clone(&permit);
         let work = Arc::clone(&ingestion.work).lock_owned().await;
         ingestion.check_open()?;
@@ -469,7 +526,7 @@ impl FlightService for Receiver {
             let mut seen_schema = false;
             while let Some(message) = input.next().await {
                 let message = message.map_err(FlightError::from)?;
-                validate_message(&message, &mut seen_schema, limits).map_err(FlightError::from)?;
+                validate_message(&message, &mut seen_schema, limits, &validation_ingestion).map_err(FlightError::from)?;
                 yield message;
             }
             if !seen_schema {
@@ -524,14 +581,35 @@ impl FlightService for Receiver {
     }
     async fn do_action(
         &self,
-        _: Request<Action>,
+        flight_action: Request<Action>,
     ) -> Result<Response<Self::DoActionStream>, Status> {
-        Err(Status::unimplemented("do action"))
+        let action = flight_action.into_inner();
+        if action.r#type != protocol::INGESTION_ID_ACTION {
+            return Err(Status::unimplemented("do action"));
+        }
+        if !action.body.is_empty() {
+            return Err(Status::invalid_argument(
+                "ingestion identity action body must be empty",
+            ));
+        }
+        let identity = self
+            .ingestion_id()
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let result = arrow_flight::Result {
+            body: identity.0.to_vec().into(),
+        };
+        let results = futures_util::stream::once(async move { Ok(result) });
+        Ok(Response::new(Box::pin(results)))
     }
     async fn list_actions(
         &self,
         _: Request<Empty>,
     ) -> Result<Response<Self::ListActionsStream>, Status> {
-        Err(Status::unimplemented("list actions"))
+        let action = ActionType {
+            r#type: protocol::INGESTION_ID_ACTION.to_owned(),
+            description: "Discover the current ingestion identity".to_owned(),
+        };
+        let actions = futures_util::stream::once(async move { Ok(action) });
+        Ok(Response::new(Box::pin(actions)))
     }
 }

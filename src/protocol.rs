@@ -5,12 +5,23 @@ use std::{
 
 use arrow_array::{Array, BinaryArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use serde::{Deserialize, Serialize};
 use tonic::Status;
 
 use crate::{Limits, Progress};
 
 /// Maximum encoded Flight message size, including protocol overhead.
 pub const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Flight action for discovering an ingestion identity.
+pub const INGESTION_ID_ACTION: &str = "axylph.ingestion-id";
+
+/// Opaque identity of one in-memory ingestion lifetime, not an authentication token.
+///
+/// Serde represents this as a fixed array of 16 bytes. Discovery alone does not
+/// pin a client to an ingestion; use [`crate::Client::expect_ingestion`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IngestionId(pub(crate) [u8; 16]);
 
 /// Shared version-zero Arrow schema for read uploads.
 pub fn schema() -> SchemaRef {

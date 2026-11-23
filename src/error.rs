@@ -13,6 +13,12 @@ use crate::Progress;
 /// An input, connection, protocol, or analysis-session error.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Generating an ingestion identity failed.
+    #[error("ingestion identity generation failed: {0}")]
+    IngestionIdentity(#[source] getrandom::Error),
+    /// Discovery returned missing, extra, or malformed identity results.
+    #[error("invalid ingestion identity action response")]
+    InvalidIngestionIdentityResponse,
     /// Batch limits are zero or exceed the supported maxima.
     #[error(
         "batch limits must be 1..=1048576 bytes and 1..=16384 reads; got {batch_bytes} bytes and {batch_reads} reads"

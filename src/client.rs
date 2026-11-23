@@ -8,7 +8,7 @@ use arrow_array::{
     builder::{ArrayBuilder, BinaryBuilder},
 };
 use arrow_flight::{
-    FlightClient, encode::FlightDataEncoderBuilder, error::FlightError,
+    Action, FlightClient, FlightDescriptor, encode::FlightDataEncoderBuilder, error::FlightError,
     flight_service_client::FlightServiceClient,
 };
 use flate2::read::MultiGzDecoder;
@@ -25,8 +25,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Endpoint;
 
 use crate::{
-    Error, Limits, Progress,
-    protocol::{MESSAGE_BYTES, schema},
+    Error, IngestionId, Limits, Progress,
+    protocol::{INGESTION_ID_ACTION, MESSAGE_BYTES, schema},
 };
 
 /// Sends FASTQ reads as Arrow batches and reports receiver validation counts.
@@ -50,13 +50,82 @@ use crate::{
 pub struct Client {
     endpoint: String,
     limits: Limits,
+    expected_ingestion: Option<IngestionId>,
 }
 
 impl Client {
     /// Use an HTTP Flight endpoint and limits for each outgoing batch.
     #[must_use]
     pub const fn new(endpoint: String, limits: Limits) -> Self {
-        Self { endpoint, limits }
+        Self {
+            endpoint,
+            limits,
+            expected_ingestion: None,
+        }
+    }
+
+    /// Require subsequent uploads to match this ingestion identity.
+    ///
+    /// This is a safety check, not authentication. An older receiver rejects
+    /// the descriptor instead of silently accepting a guarded upload.
+    #[must_use]
+    pub const fn expect_ingestion(mut self, identity: IngestionId) -> Self {
+        self.expected_ingestion = Some(identity);
+        self
+    }
+
+    /// Discover the receiver's current identity without pinning this client.
+    ///
+    /// Use [`Self::expect_ingestion`] to guard subsequent uploads.
+    ///
+    /// ```no_run
+    /// use std::io::Cursor;
+    ///
+    /// use axylph::{Client, Error, Limits};
+    ///
+    /// async fn upload_to_one_ingestion() -> Result<(), Error> {
+    ///     let client = Client::new("http://127.0.0.1:50051".into(), Limits::default());
+    ///     let identity = client.ingestion_id().await?;
+    ///     let client = client.expect_ingestion(identity);
+    ///     let input = Cursor::new(&b"@read1\nACGT\n+\nIIII\n"[..]);
+    ///     client.send(input, |_| {}).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns connection, remote status, or malformed action response errors.
+    pub async fn ingestion_id(&self) -> Result<IngestionId, Error> {
+        let mut client = self.connect().await?;
+        let action = Action {
+            r#type: INGESTION_ID_ACTION.to_owned(),
+            body: Vec::new().into(),
+        };
+        let mut responses = client.do_action(action).await?;
+        let bytes = responses
+            .next()
+            .await
+            .ok_or(Error::InvalidIngestionIdentityResponse)??;
+        let identity = bytes
+            .as_ref()
+            .try_into()
+            .map(IngestionId)
+            .map_err(|_| Error::InvalidIngestionIdentityResponse)?;
+        if let Some(result) = responses.next().await {
+            result?;
+            return Err(Error::InvalidIngestionIdentityResponse);
+        }
+        Ok(identity)
+    }
+
+    async fn connect(&self) -> Result<FlightClient, Error> {
+        let channel = Endpoint::from_shared(self.endpoint.clone())?
+            .connect()
+            .await?;
+        let inner = FlightServiceClient::new(channel)
+            .max_decoding_message_size(MESSAGE_BYTES)
+            .max_encoding_message_size(MESSAGE_BYTES);
+        Ok(FlightClient::new_from_inner(inner))
     }
 
     /// Read plain or gzip FASTQ and report progress without terminal output.
@@ -71,6 +140,8 @@ impl Client {
     /// Data already handed to the transport may still reach the receiver, and
     /// accepted reads are not rolled back. The peer may observe request EOF
     /// rather than a cancellation status. No automatic retry is attempted.
+    /// Identity-pinned uploads are checked at the receiver before accepting reads;
+    /// the client parser may already have read ahead when rejection arrives.
     ///
     /// # Errors
     /// Returns an error for invalid input, exceeded limits, connection failure,
@@ -80,13 +151,7 @@ impl Client {
         R: Read + Send + 'static,
         F: FnMut(Progress) + Send,
     {
-        let channel = Endpoint::from_shared(self.endpoint.clone())?
-            .connect()
-            .await?;
-        let inner = FlightServiceClient::new(channel)
-            .max_decoding_message_size(MESSAGE_BYTES)
-            .max_encoding_message_size(MESSAGE_BYTES);
-        let mut client = FlightClient::new_from_inner(inner);
+        let mut client = self.connect().await?;
         let (sender, receiver) = mpsc::channel(1);
         let (error_sender, mut local_error) = oneshot::channel();
         // No values are sent: dropping the sole sender cancels both producers.
@@ -105,8 +170,12 @@ impl Client {
                 }
             }
         });
+        let descriptor = self
+            .expected_ingestion
+            .map(|identity| FlightDescriptor::new_cmd(identity.0.to_vec()));
         let encoded = FlightDataEncoderBuilder::new()
             .with_schema(schema())
+            .with_flight_descriptor(descriptor)
             .with_max_flight_data_size(MESSAGE_BYTES)
             .build(ReceiverStream::new(receiver))
             .take_until(async move {

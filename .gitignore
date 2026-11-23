@@ -33,6 +33,7 @@
 !/src/session.rs
 !/tests/
 !/tests/transfer.rs
+!/tests/ingestion_identity.rs
 !/tests/cli.rs
 !/tests/accumulation.rs
 !/tests/profiling.rs
