@@ -20,6 +20,9 @@
 # Source and tests
 !/src/
 !/src/client.rs
+!/src/client/
+!/src/client/tests.rs
+!/src/client/lifecycle_tests.rs
 !/src/config.rs
 !/src/display.rs
 !/src/error.rs

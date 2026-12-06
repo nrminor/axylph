@@ -12,7 +12,7 @@ use arrow_flight::{
     flight_service_client::FlightServiceClient,
 };
 use flate2::read::MultiGzDecoder;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use seq_io::{
     fastq::{Reader, Record},
     policy::DoubleUntilLimited,
@@ -28,6 +28,20 @@ use crate::{
     Error, IngestionId, Limits, Progress,
     protocol::{INGESTION_ID_ACTION, MESSAGE_BYTES, schema},
 };
+
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod tests;
+
+/// A validated receiver receipt or client-checked upload completion.
+#[derive(Debug, Eq, PartialEq)]
+pub enum UploadEvent {
+    /// Includes complete receipts, which may still be followed by an error.
+    Receipt(Progress),
+    /// Response EOF and successful parsing established matching final counts.
+    Completed(Progress),
+}
 
 /// Sends FASTQ reads as Arrow batches and reports receiver validation counts.
 ///
@@ -151,72 +165,103 @@ impl Client {
         R: Read + Send + 'static,
         F: FnMut(Progress) + Send,
     {
-        let mut client = self.connect().await?;
-        let (sender, receiver) = mpsc::channel(1);
-        let (error_sender, mut local_error) = oneshot::channel();
-        // No values are sent: dropping the sole sender cancels both producers.
-        let (_cancel_on_drop, mut cancelled) = watch::channel(());
-        let mut request_cancelled = cancelled.clone();
-        let limits = self.limits;
-        let parser = tokio::task::spawn_blocking(move || {
-            match read_batches(reader, limits, &sender, &mut cancelled) {
-                Ok(progress) => Some(progress),
-                Err(error) => {
-                    let notice = FlightError::protocol(error.to_string());
-                    // Preserve the cause before Flight can report the stream failure.
-                    let _ = error_sender.send(error);
-                    let _ = send_batch(&sender, &mut cancelled, Err(notice));
-                    None
+        let upload = self.upload(reader);
+        tokio::pin!(upload);
+        while let Some(event) = upload.next().await {
+            match event? {
+                UploadEvent::Receipt(progress) if !progress.complete => on_progress(progress),
+                UploadEvent::Receipt(_) => {}
+                UploadEvent::Completed(progress) => {
+                    on_progress(progress);
+                    return Ok(progress);
                 }
             }
-        });
-        let descriptor = self
-            .expected_ingestion
-            .map(|identity| FlightDescriptor::new_cmd(identity.0.to_vec()));
-        let encoded = FlightDataEncoderBuilder::new()
-            .with_schema(schema())
-            .with_flight_descriptor(descriptor)
-            .with_max_flight_data_size(MESSAGE_BYTES)
-            .build(ReceiverStream::new(receiver))
-            .take_until(async move {
-                let _ = request_cancelled.changed().await;
+        }
+        Err(Error::MissingCompletion)
+    }
+
+    /// Upload only when polled, yielding each validated receipt before continuing.
+    ///
+    /// A complete receipt is not checked completion: later response, parser, or
+    /// count failures still terminate the stream with an error. `Completed` is
+    /// emitted once, after all checks, and is followed by EOF.
+    ///
+    /// Pausing consumption does not stop buffered parser or transport work.
+    /// Dropping the stream cooperatively cancels as described by [`Self::send`];
+    /// it cannot interrupt an active read or roll back accepted data.
+    pub(crate) fn upload<R>(
+        &self,
+        reader: R,
+    ) -> impl Stream<Item = Result<UploadEvent, Error>> + Send
+    where
+        R: Read + Send + 'static,
+    {
+        async_stream::try_stream! {
+            let mut client = self.connect().await?;
+            let (sender, receiver) = mpsc::channel(1);
+            let (error_sender, mut local_error) = oneshot::channel();
+            // No values are sent: dropping the sole sender cancels both producers.
+            let (_cancel_on_drop, mut cancelled) = watch::channel(());
+            let mut request_cancelled = cancelled.clone();
+            let limits = self.limits;
+            let parser = tokio::task::spawn_blocking(move || {
+                match read_batches(reader, limits, &sender, &mut cancelled) {
+                    Ok(progress) => Some(progress),
+                    Err(error) => {
+                        let notice = FlightError::protocol(error.to_string());
+                        // Preserve the cause before Flight can report the stream failure.
+                        let _ = error_sender.send(error);
+                        let _ = send_batch(&sender, &mut cancelled, Err(notice));
+                        None
+                    }
+                }
             });
-        let mut responses = client
-            .do_put(encoded)
-            .await
-            .map_err(|error| transfer_error(error, &mut local_error))?;
-        let mut last = Progress::default();
-        while let Some(response) = responses.next().await {
-            let response = response.map_err(|error| transfer_error(error, &mut local_error))?;
-            let progress: Progress = serde_json::from_slice(&response.app_metadata)?;
-            if last.complete
-                || progress.reads < last.reads
-                || progress.bases < last.bases
-                || (progress.complete
-                    && (progress.reads != last.reads || progress.bases != last.bases))
-            {
-                return Err(Error::InconsistentProgress);
+            let descriptor = self
+                .expected_ingestion
+                .map(|identity| FlightDescriptor::new_cmd(identity.0.to_vec()));
+            let encoded = FlightDataEncoderBuilder::new()
+                .with_schema(schema())
+                .with_flight_descriptor(descriptor)
+                .with_max_flight_data_size(MESSAGE_BYTES)
+                .build(ReceiverStream::new(receiver))
+                .take_until(async move {
+                    let _ = request_cancelled.changed().await;
+                });
+            let mut responses = client
+                .do_put(encoded)
+                .await
+                .map_err(|error| transfer_error(error, &mut local_error))?;
+            let mut last = Progress::default();
+            while let Some(response) = responses.next().await {
+                let response = response.map_err(|error| transfer_error(error, &mut local_error))?;
+                let progress: Progress = serde_json::from_slice(&response.app_metadata)?;
+                if last.complete
+                    || progress.reads < last.reads
+                    || progress.bases < last.bases
+                    || (progress.complete
+                        && (progress.reads != last.reads || progress.bases != last.bases))
+                {
+                    Err(Error::InconsistentProgress)?;
+                }
+                last = progress;
+                yield UploadEvent::Receipt(progress);
             }
-            last = progress;
-            if !progress.complete {
-                on_progress(progress);
+            drop(responses);
+            let expected = match parser.await? {
+                Some(expected) => expected,
+                None => Err(local_error.await.map_err(|_| Error::UploadClosed)?)?,
+            };
+            if !last.complete {
+                Err(Error::MissingCompletion)?;
             }
+            if last != expected {
+                Err(Error::CountMismatch {
+                    expected,
+                    received: last,
+                })?;
+            }
+            yield UploadEvent::Completed(last);
         }
-        drop(responses);
-        let Some(expected) = parser.await? else {
-            return Err(local_error.await.map_err(|_| Error::UploadClosed)?);
-        };
-        if !last.complete {
-            return Err(Error::MissingCompletion);
-        }
-        if last != expected {
-            return Err(Error::CountMismatch {
-                expected,
-                received: last,
-            });
-        }
-        on_progress(last);
-        Ok(last)
     }
 }
 
