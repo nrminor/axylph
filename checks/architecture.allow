@@ -1,0 +1,5 @@
+# Reviewed existing findings. Remove resolved entries; new findings are advisory.
+module-cycle axylph::config,axylph::display,axylph::server
+module-cycle axylph::http,axylph::receiver,axylph::session
+tangle axylph::Limits,axylph::Progress,axylph::error::Error
+field-leak axylph::receiver::Receiver::ingestion

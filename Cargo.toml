@@ -38,12 +38,20 @@ tokio-stream = { version = "=0.1.19", default-features = false }
 tonic = { version = "=0.14.9", default-features = false, features = ["transport", "router", "codegen"] }
 
 [dev-dependencies]
+proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
+syn = { version = "=2.0.119", features = ["full", "visit"] }
 tokio = { version = "=1.54.1", features = ["test-util", "process"] }
+
+[[example]]
+name = "conventions"
+path = "checks/main.rs"
+test = true
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 unwrap_used = "deny"
+disallowed_methods = "deny"
 expect_used = "deny"
 indexing_slicing = "deny"
 arithmetic_side_effects = "deny"

@@ -1,4 +1,9 @@
-allow-unwrap-in-tests = true
+allow-unwrap-in-tests = false
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
+disallowed-methods = [
+    { path = "core::option::Option::unwrap_unchecked", reason = "Handle absence explicitly instead of invoking undefined behavior" },
+    { path = "core::result::Result::unwrap_unchecked", reason = "Propagate the error or handle it explicitly" },
+    { path = "core::result::Result::unwrap_err_unchecked", reason = "Handle unexpected success explicitly" },
+]

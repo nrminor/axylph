@@ -9,6 +9,7 @@ mr-boxington = "1.29.1"
 "cargo:bacon" = "3.24.0"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.143"
 "github:bahdotsh/wrkflw" = "0.8.0"
+"github:deterministic-machines/deslop-please" = "0.2.0"
 
 [env]
 MBX_SCHEDULER_TESTS = "1"
@@ -18,8 +19,16 @@ RUSTDOCFLAGS = "-D warnings"
 ".agents/repos/sylph" = { url = "https://github.com/bluenote-1577/sylph.git" }
 
 [tasks.check]
-description = "Check formatting, lints, tests, documentation, and schema"
-run = [{ task = "fmt-check" }, { task = "lint" }, { task = "lint-no-default-features" }, { task = "test" }, { task = "test-no-default-features" }, { task = "test-doc" }, { task = "doc-check" }, { task = "schema-check" }]
+description = "Check conventions, formatting, lints, tests, documentation, and schema"
+run = [{ task = "sources" }, { task = "fmt-check" }, { task = "lint" }, { task = "lint-no-default-features" }, { task = "architecture" }, { task = "test" }, { task = "test-no-default-features" }, { task = "test-doc" }, { task = "doc-check" }, { task = "schema-check" }]
+
+[tasks.sources]
+description = "Check module imports and locally untracked Rust sources in JJ workspaces"
+run = "cargo run --locked --example conventions -- sources"
+
+[tasks.architecture]
+description = "Report new architectural findings without blocking on them"
+run = "cargo run --locked --example conventions -- architecture"
 
 [tasks.schema]
 description = "Regenerate the configuration schema"
@@ -36,21 +45,21 @@ run = "cargo fmt --all -- --check"
 run = "cargo fmt --all"
 
 [tasks.lint]
-run = "cargo clippy --locked --all-targets --all-features -- -D warnings"
+run = "cargo run --locked --example conventions -- --all-features"
 
 [tasks.test]
-run = "cargo nextest run --locked --all-features --no-tests=pass"
+run = "cargo nextest run --locked --all-features --no-tests=fail"
 
 [tasks.lint-no-default-features]
 description = "Lint without optional features"
-run = "cargo clippy --locked --all-targets --no-default-features -- -D warnings"
+run = "cargo run --locked --example conventions -- --no-default-features"
 
 [tasks.test-no-default-features]
 description = "Test without optional features"
-run = "cargo nextest run --locked --no-default-features --no-tests=pass"
+run = "cargo nextest run --locked --no-default-features --no-tests=fail"
 
 [tasks.test-all]
-run = "cargo nextest run --locked --all-features --no-tests=pass --run-ignored all"
+run = "cargo nextest run --locked --all-features --no-tests=fail --run-ignored all"
 
 [tasks.test-doc]
 description = "Test library examples when the package has a library"

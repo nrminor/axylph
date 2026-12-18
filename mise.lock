@@ -101,6 +101,41 @@ checksum_source = "mise-versions"
 url = "https://github.com/bahdotsh/wrkflw/releases/download/v0.8.0/wrkflw-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/bahdotsh/wrkflw/releases/assets/401841588"
 
+[[tools."github:deterministic-machines/deslop-please"]]
+version = "0.2.0"
+backend = "github:deterministic-machines/deslop-please"
+specifiers = ["0.2.0"]
+
+[tools."github:deterministic-machines/deslop-please"."platforms.linux-arm64"]
+checksum = "sha256:f53e7c4233e2b785d884ea876ee79a29236f0e95abc13d0d1dca91a190150362"
+checksum_source = "mise-versions"
+url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-aarch64-unknown-linux-musl-v0.2.0.tar.gz"
+url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/806387700"
+
+[tools."github:deterministic-machines/deslop-please"."platforms.linux-arm64-musl"]
+checksum = "sha256:f53e7c4233e2b785d884ea876ee79a29236f0e95abc13d0d1dca91a190150362"
+checksum_source = "mise-versions"
+url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-aarch64-unknown-linux-musl-v0.2.0.tar.gz"
+url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/806387700"
+
+[tools."github:deterministic-machines/deslop-please"."platforms.linux-x64"]
+checksum = "sha256:af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d"
+checksum_source = "mise-versions"
+url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-x86_64-unknown-linux-musl-v0.2.0.tar.gz"
+url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/806387699"
+
+[tools."github:deterministic-machines/deslop-please"."platforms.linux-x64-musl"]
+checksum = "sha256:af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d"
+checksum_source = "mise-versions"
+url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-x86_64-unknown-linux-musl-v0.2.0.tar.gz"
+url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/806387699"
+
+[tools."github:deterministic-machines/deslop-please"."platforms.macos-arm64"]
+checksum = "sha256:dfac4b54303f24a4133c0022a7cb4e11b2fc851cb10ed99294d3c27b44d951a8"
+checksum_source = "mise-versions"
+url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-aarch64-apple-darwin-v0.2.0.tar.gz"
+url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/806387696"
+
 [[tools.mr-boxington]]
 version = "1.29.1"
 backend = "packslip:github.com/jdx/mr-boxington"
