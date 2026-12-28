@@ -40,9 +40,10 @@ async fn interrupt(child: Child, signal: &str, status: &Value) -> Result<()> {
         "{stderr}"
     );
     for field in ["run", "control_address"] {
-        let value = status[field]
-            .as_str()
-            .ok_or_else(|| eyre!("missing {field}"))?;
+        let value = status
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| eyre!("missing {field} in status: {status}"))?;
         ensure!(stderr.contains(value), "{stderr}");
     }
     Ok(())
@@ -108,11 +109,18 @@ async fn watch_merges_settings_and_resume_preserves_the_run_until_stop() -> Resu
         ],
     )
     .spawn()?;
-    let first = status(&c, &mut child, |v| v["completed"] == 1).await?;
+    let first = status(&c, &mut child, |v| {
+        v.get("completed").and_then(Value::as_u64) == Some(1)
+    })
+    .await?;
     ensure!(c.receiver.ingestion_status().processed.reads() == 2);
     interrupt(child, "-INT", &first).await?;
     // Two one-read batches and a complete receipt.
-    ensure!(c.open().await?.attempts(None)?[0].count == 3);
+    let attempts = c.open().await?.attempts(None)?;
+    let first_attempt = attempts
+        .first()
+        .ok_or_else(|| eyre!("missing completed attempt"))?;
+    ensure!(first_attempt.count == 3);
 
     // Neither the original configuration nor current transfer settings are needed.
     fs::remove_file(root.join("config/watch.toml"))?;
@@ -132,15 +140,28 @@ async fn watch_merges_settings_and_resume_preserves_the_run_until_stop() -> Resu
         ],
     );
     let mut child = resume.spawn()?;
-    let paused = status(&c, &mut child, |v| v["pause"].is_object()).await?;
-    ensure!(paused["run"] == first["run"] && paused["completed"] == 1);
+    let paused = status(&c, &mut child, |v| {
+        v.get("pause").is_some_and(Value::is_object)
+    })
+    .await?;
+    let run = first
+        .get("run")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("missing initial run ID: {first}"))?;
+    ensure!(
+        paused.get("run").and_then(Value::as_str) == Some(run)
+            && paused.get("completed").and_then(Value::as_u64) == Some(1)
+    );
     interrupt(child, "-TERM", &paused).await?;
 
     c.disconnect().await?;
     fs::remove_dir_all(&c.run.settings.input)?;
     let mut child = resume.spawn()?;
-    let recovered = status(&c, &mut child, |v| v["pause"].is_object()).await?;
-    ensure!(paused["pause"] == recovered["pause"]);
+    let recovered = status(&c, &mut child, |v| {
+        v.get("pause").is_some_and(Value::is_object)
+    })
+    .await?;
+    ensure!(paused.get("pause") == recovered.get("pause"));
     let stopped = stop(&c, child, &paused).await?;
     let again = timeout(DEADLINE, resume.output()).await??;
     ensure!(again.status.success() && again.stdout == stopped);
@@ -178,18 +199,40 @@ async fn killed_after_acceptance_resumes_at_the_unanswered_attempt() -> Result<(
     )
     .spawn()?;
     let accepted = status(&c, &mut child, |v| {
-        v["active"]["count"] == 0 && c.receiver.ingestion_status().processed.reads() == 1
+        v.pointer("/active/count").and_then(Value::as_u64) == Some(0)
+            && c.receiver.ingestion_status().processed.reads() == 1
     })
     .await?;
     timeout(DEADLINE, child.kill()).await??;
     release.notify_one();
 
     let mut resumed = binary(root, &["resume", "saved"], &[]).spawn()?;
-    let status = status(&c, &mut resumed, |v| v["pause"].is_object()).await?;
-    let pause = &status["pause"];
-    ensure!(status["run"] == accepted["run"] && status["completed"] == 0);
-    ensure!(pause["attempt"] == accepted["active"]["attempt"] && pause["count"] == 0);
-    ensure!(pause["reason"] == "PossiblyAccepted" && pause["failure"] == "Interrupted");
+    let status = status(&c, &mut resumed, |v| {
+        v.get("pause").is_some_and(Value::is_object)
+    })
+    .await?;
+    let attempt = accepted
+        .pointer("/active/attempt")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| eyre!("missing accepted attempt ID in status: {accepted}"))?;
+    let pause = status
+        .get("pause")
+        .ok_or_else(|| eyre!("missing pause in status: {status}"))?;
+    let run = accepted
+        .get("run")
+        .ok_or_else(|| eyre!("missing run ID in status: {accepted}"))?;
+    ensure!(
+        status.get("run") == Some(run)
+            && status.get("completed").and_then(Value::as_u64) == Some(0)
+    );
+    ensure!(
+        pause.get("attempt").and_then(Value::as_u64) == Some(attempt)
+            && pause.get("count").and_then(Value::as_u64) == Some(0)
+    );
+    ensure!(
+        pause.get("reason").and_then(Value::as_str) == Some("PossiblyAccepted")
+            && pause.get("failure").and_then(Value::as_str) == Some("Interrupted")
+    );
     stop(&c, resumed, &status).await?;
     ensure!(c.receiver.ingestion_status().processed.reads() == 1);
     ensure!(c.open().await?.attempts(None)?.len() == 1);
@@ -200,8 +243,8 @@ async fn killed_after_acceptance_resumes_at_the_unanswered_attempt() -> Result<(
 async fn watch_requires_explicit_settings_and_resume_rejects_overrides() -> Result<()> {
     let c = Live::new().await?;
     let root = &c.run.root;
-    for (args, expected) in [
-        (&["watch", "reads", "saved"][..], "--quiet-ms"),
+    let cases: [(&[&str], &str); 7] = [
+        (&["watch", "reads", "saved"], "--quiet-ms"),
         (
             &["watch", "reads", "saved", "--quiet-ms", "10"],
             "--control-address",
@@ -225,7 +268,8 @@ async fn watch_requires_explicit_settings_and_resume_rejects_overrides() -> Resu
             &["resume", "saved", "--server", "http://localhost"],
             "--server",
         ),
-    ] {
+    ];
+    for (args, expected) in cases {
         let result = timeout(DEADLINE, binary(root, args, &[]).output()).await??;
         let stderr = String::from_utf8(result.stderr)?;
         ensure!(!result.status.success() && result.stdout.is_empty());

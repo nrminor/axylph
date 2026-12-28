@@ -1,12 +1,13 @@
 //! Exercise the operator workflow against one real binary.
-use std::{fmt::Write, fs, io::Cursor, net::SocketAddr, path::Path, time::Duration};
+use core::{fmt::Write, net::SocketAddr, time::Duration};
+use std::{fs, io::Cursor, path::Path};
 
 use super::{DEADLINE, Fixture, binary, preserve_failure, profile_endpoint, test_directory};
 use axylph::{Client, Limits};
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    Request,
+    Method, Request,
     body::{Bytes, Incoming},
     client::conn::http1,
 };
@@ -14,30 +15,36 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::{net::TcpStream, time::timeout};
 
+enum SessionRequest {
+    Get,
+    Post(Value),
+    Delete,
+}
+
 struct Peer(SocketAddr);
 
 impl Peer {
     async fn request(
         &self,
-        method: &str,
+        request: SessionRequest,
         path: &str,
-        body: Value,
         expected: u16,
     ) -> Result<Incoming> {
         let stream = TcpStream::connect(self.0).await?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
+        let (method, body) = match request {
+            SessionRequest::Get => (Method::GET, Bytes::new()),
+            SessionRequest::Post(body) => (Method::POST, Bytes::from(serde_json::to_vec(&body)?)),
+            SessionRequest::Delete => (Method::DELETE, Bytes::new()),
+        };
         let request = Request::builder()
-            .method(method)
+            .method(&method)
             .uri(path)
             .header("host", self.0.to_string())
             .header("connection", "close")
             .header("content-type", "application/json")
-            .body(Full::new(if body.is_null() {
-                Bytes::new()
-            } else {
-                Bytes::from(serde_json::to_vec(&body)?)
-            }))?;
+            .body(Full::new(body))?;
         let response = sender.send_request(request).await?;
         ensure!(
             response.status() == expected,
@@ -52,8 +59,8 @@ impl Peer {
         Ok(response.into_body())
     }
 
-    async fn json(&self, method: &str, path: &str, body: Value, expected: u16) -> Result<Value> {
-        let incoming = self.request(method, path, body, expected).await?;
+    async fn json(&self, request: SessionRequest, path: &str, expected: u16) -> Result<Value> {
+        let incoming = self.request(request, path, expected).await?;
         let bytes = Limited::new(incoming, 65536)
             .collect()
             .await
@@ -63,7 +70,7 @@ impl Peer {
     }
 
     async fn profile(&self) -> Result<Value> {
-        self.json("GET", "/profile", Value::Null, 200).await
+        self.json(SessionRequest::Get, "/profile", 200).await
     }
 
     async fn upload(client: &Client) -> Result<()> {
@@ -83,54 +90,65 @@ impl Peer {
         Ok(())
     }
 
-    async fn journey(&self) -> Result<()> {
-        let mut events = Events {
-            body: self.request("GET", "/events", Value::Null, 200).await?,
-            pending: Vec::new(),
-        };
-        let initial = events.snapshot().await?;
-        ensure!(initial == self.profile().await? && initial.get("session") == Some(&Value::Null));
+    async fn verify_idle(&self, initial: &Value) -> Result<()> {
+        ensure!(*initial == self.profile().await? && initial.get("session") == Some(&Value::Null));
         // A malformed handoff must not start a session on an idle server.
         let failure = self
             .json(
-                "POST",
+                SessionRequest::Post(json!({"reference":"A"})),
                 "/sessions/bad-id/handoff",
-                json!({"reference":"A"}),
                 400,
             )
             .await?;
         ensure!(failure.pointer("/error/code") == Some(&json!("invalid_session")));
-        ensure!(self.profile().await? == initial);
-        let failure = self.json("POST", "/finish", json!({}), 409).await?;
+        ensure!(self.profile().await? == *initial);
+        let failure = self
+            .json(SessionRequest::Post(json!({})), "/finish", 409)
+            .await?;
         ensure!(failure.pointer("/error/code") == Some(&json!("no_session")));
+        Ok(())
+    }
+
+    async fn journey(&self) -> Result<()> {
+        let mut events = Events {
+            body: self.request(SessionRequest::Get, "/events", 200).await?,
+            pending: Vec::new(),
+        };
+        let initial = events.snapshot().await?;
+        self.verify_idle(&initial).await?;
         let client = Client::new(format!("http://{}", self.0), Limits::default());
         let id = client.ingestion_id().await?;
         let client = client.expect_ingestion(id);
         Self::upload(&client).await?;
-        self.json(
-            "POST",
-            "/sessions",
-            json!({"reference":"../reference.syldb"}),
-            404,
-        )
-        .await?;
-        self.json(
-            "POST",
-            "/sessions",
-            json!({"reference":"A","path":"other"}),
-            422,
-        )
-        .await?;
+        for (body, expected) in [
+            (json!({"reference":"../reference.syldb"}), 404),
+            (json!({"reference":"A","path":"other"}), 422),
+        ] {
+            self.json(SessionRequest::Post(body), "/sessions", expected)
+                .await?;
+        }
         let first = self
-            .json("POST", "/sessions", json!({"reference":"A"}), 200)
+            .json(
+                SessionRequest::Post(json!({"reference":"A"})),
+                "/sessions",
+                200,
+            )
             .await?;
-        let a = check(&first, "A", "a.fa", "164", "167")?;
+        let a = check(&first, "A", &PROFILE_A)?;
         ensure!(first == events.snapshot().await?);
         let handoff = format!("/sessions/{a}/handoff");
-        self.json("POST", "/sessions", json!({"reference":"B"}), 409)
-            .await?;
+        self.json(
+            SessionRequest::Post(json!({"reference":"B"})),
+            "/sessions",
+            409,
+        )
+        .await?;
         let failure = self
-            .json("POST", &handoff, json!({"reference":"missing"}), 422)
+            .json(
+                SessionRequest::Post(json!({"reference":"missing"})),
+                &handoff,
+                422,
+            )
             .await?;
         ensure!(
             failure.pointer("/error/code") == Some(&json!("profile"))
@@ -138,15 +156,19 @@ impl Peer {
         );
         ensure!(first == self.profile().await?);
         let second = self
-            .json("POST", &handoff, json!({"reference":"B"}), 200)
+            .json(
+                SessionRequest::Post(json!({"reference":"B"})),
+                &handoff,
+                200,
+            )
             .await?;
-        let b = check(&second, "B", "b.fa", "45", "207")?;
+        let b = check(&second, "B", &PROFILE_B)?;
         ensure!(a != b && second == events.snapshot().await?);
-        self.json("DELETE", &format!("/sessions/{a}"), Value::Null, 409)
+        self.json(SessionRequest::Delete, &format!("/sessions/{a}"), 409)
             .await?;
         ensure!(self.profile().await? == second);
         let retired = self
-            .json("DELETE", &format!("/sessions/{b}"), Value::Null, 200)
+            .json(SessionRequest::Delete, &format!("/sessions/{b}"), 200)
             .await?;
         ensure!(
             retired.get("session") == Some(&Value::Null)
@@ -155,23 +177,34 @@ impl Peer {
         ensure!(retired == events.snapshot().await? && retired == self.profile().await?);
         ensure!(client.ingestion_id().await? == id);
         let again = self
-            .json("POST", "/sessions", json!({"reference":"A"}), 200)
+            .json(
+                SessionRequest::Post(json!({"reference":"A"})),
+                "/sessions",
+                200,
+            )
             .await?;
-        let next = check(&again, "A", "a.fa", "164", "167")?;
+        let next = check(&again, "A", &PROFILE_A)?;
         ensure!(a != next && again == events.snapshot().await?);
-        let end = self.json("POST", "/finish", json!({}), 200).await?;
+        let end = self
+            .json(SessionRequest::Post(json!({})), "/finish", 200)
+            .await?;
         ensure!(
             end.get("profile") == again.get("profile")
                 && end.pointer("/status/state") == Some(&json!("stopped"))
         );
         self.json(
-            "POST",
+            SessionRequest::Post(json!({"reference":"B"})),
             &format!("/sessions/{next}/handoff"),
-            json!({"reference":"B"}),
             409,
         )
         .await?;
-        ensure!(end == self.json("POST", "/finish", json!({}), 200).await?);
+        let repeated = self
+            .json(SessionRequest::Post(json!({})), "/finish", 200)
+            .await?;
+        ensure!(
+            end == repeated,
+            "finish changed the stopped snapshot: {repeated}"
+        );
         Ok(())
     }
 
@@ -183,15 +216,14 @@ impl Peer {
             .ok_or_else(|| eyre!("missing startup id"))?;
         ensure!(initial.pointer("/session/reference") == Some(&json!("startup")));
         let mut events = Events {
-            body: self.request("GET", "/events", Value::Null, 200).await?,
+            body: self.request(SessionRequest::Get, "/events", 200).await?,
             pending: Vec::new(),
         };
         ensure!(events.snapshot().await? == initial);
         let second = self
             .json(
-                "POST",
+                SessionRequest::Post(json!({"reference":"B"})),
                 &format!("/sessions/{a}/handoff"),
-                json!({"reference":"B"}),
                 200,
             )
             .await?;
@@ -204,28 +236,38 @@ impl Peer {
         Self::upload(&client).await?;
         // A periodic refresh, not an explicit control request, must now use B.
         let updated = events.snapshot().await?;
-        ensure!(check(&updated, "B", "b.fa", "45", "207")? == b);
+        ensure!(check(&updated, "B", &PROFILE_B)? == b);
         let third = self
             .json(
-                "POST",
+                SessionRequest::Post(json!({"reference":"startup"})),
                 &format!("/sessions/{b}/handoff"),
-                json!({"reference":"startup"}),
                 200,
             )
             .await?;
-        let next = check(&third, "startup", "a.fa", "164", "167")?;
+        let next = check(&third, "startup", &PROFILE_A)?;
         ensure!(a != next && b != next && third == events.snapshot().await?);
         Ok(())
     }
 }
 
-fn check<'a>(
-    v: &'a Value,
-    reference: &str,
-    genome: &str,
-    hits: &str,
-    total: &str,
-) -> Result<&'a str> {
+struct ProfileRow {
+    genome: &'static str,
+    contained: &'static str,
+    sampled: &'static str,
+}
+
+const PROFILE_A: ProfileRow = ProfileRow {
+    genome: "a.fa",
+    contained: "164",
+    sampled: "167",
+};
+const PROFILE_B: ProfileRow = ProfileRow {
+    genome: "b.fa",
+    contained: "45",
+    sampled: "207",
+};
+
+fn check<'a>(v: &'a Value, reference: &str, row: &ProfileRow) -> Result<&'a str> {
     let id = v
         .pointer("/session/id")
         .and_then(Value::as_str)
@@ -240,10 +282,10 @@ fn check<'a>(
             .and_then(Value::as_array)
             .is_some_and(|rows| rows.len() == 1)
     );
-    ensure!(v.pointer("/profile/rows/0/genome_name") == Some(&json!(genome)));
+    ensure!(v.pointer("/profile/rows/0/genome_name") == Some(&json!(row.genome)));
     ensure!(
         v.pointer("/profile/rows/0/containment")
-            == Some(&json!({"contained":hits,"sampled":total}))
+            == Some(&json!({"contained":row.contained,"sampled":row.sampled}))
     );
     Ok(id)
 }

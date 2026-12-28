@@ -16,6 +16,7 @@ use axylph::{
     UploadRecoveryAction, WatchError,
 };
 use color_eyre::eyre::{Result, ensure, eyre};
+use core::time::Duration;
 use flate2::{Compression, write::GzEncoder};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -27,7 +28,6 @@ use std::{
     os::unix::fs::symlink,
     path::Path,
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -102,19 +102,18 @@ async fn http(addr: &str, token: &str, path: &str, body: Option<Value>) -> Resul
     let socket = TcpStream::connect(addr).await?;
     let (mut tx, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
     let connection = tokio::spawn(connection);
+    let (method, bytes) = match body {
+        Some(body) => ("POST", Bytes::from(serde_json::to_vec(&body)?)),
+        None => ("GET", Bytes::new()),
+    };
     let request = hyper::Request::builder()
-        .method(if body.is_some() { "POST" } else { "GET" })
+        .method(method)
         .uri(path)
         .header("Host", addr)
         .header("Connection", "close")
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::from(
-            body.as_ref()
-                .map(serde_json::to_vec)
-                .transpose()?
-                .unwrap_or_default(),
-        )))?;
+        .body(Full::new(bytes))?;
     let response = tx.send_request(request).await?;
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await?.to_bytes();
@@ -149,23 +148,31 @@ impl Live {
         .await
         .map_err(|e| eyre!("{e}: last status = {last}"))?
     }
-    async fn decide(&self, v: &Value, action: &str) -> Result<u16> {
-        let path = format!(
-            "/pauses/{}/decision",
-            v.pointer("/pause/id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| eyre!("no pause"))?
-        );
+    async fn decide(&self, status: &Value, action: &str) -> Result<u16> {
+        let run = status
+            .get("run")
+            .and_then(Value::as_str)
+            .ok_or_else(|| eyre!("missing run ID in status: {status}"))?;
+        let id = pause_id(status).ok_or_else(|| eyre!("missing pause ID in status: {status}"))?;
+        self.decide_pause(run, id, action).await
+    }
+
+    async fn decide_pause(&self, run: &str, id: &str, action: &str) -> Result<u16> {
+        let path = format!("/pauses/{id}/decision");
         Ok(http(
             &self.run.settings.control_address,
             TOKEN,
             &path,
-            Some(json!({"run":v.get("run"),"action":action})),
+            Some(json!({"run":run,"action":action})),
         )
         .await?
         .0)
     }
 }
+fn pause_id(status: &Value) -> Option<&str> {
+    status.pointer("/pause/id").and_then(Value::as_str)
+}
+
 #[tokio::test]
 async fn guarded_upload_then_changed_source_skip_and_stop() -> Result<()> {
     let c = Live::new().await?;
@@ -179,8 +186,10 @@ async fn guarded_upload_then_changed_source_skip_and_stop() -> Result<()> {
     symlink(&first, input.join("link.fastq"))?;
     let watcher = c.create().await?;
     let task = tokio::spawn(watcher.run());
-    let one = c.until(|v| v["completed"] == 1).await?;
-    ensure!(one["pause"].is_null());
+    let one = c
+        .until(|v| v.get("completed").and_then(Value::as_u64) == Some(1))
+        .await?;
+    ensure!(one.get("pause") == Some(&Value::Null));
     ensure!(
         http(
             &c.run.settings.control_address,
@@ -194,22 +203,20 @@ async fn guarded_upload_then_changed_source_skip_and_stop() -> Result<()> {
     let staging = input.join("a.tmp");
     fs::write(&staging, [READ, READ].concat())?;
     fs::rename(&staging, &first)?;
-    let pause = c.until(|v| v["pause"]["id"].is_string()).await?;
-    let mut stale = pause.clone();
-    stale["run"] = json!("other");
-    ensure!(c.decide(&stale, "skip").await? == 409);
-    let id = pause["pause"]["id"]
-        .as_str()
-        .ok_or_else(|| eyre!("no pause id"))?;
+    let pause = c.until(|v| pause_id(v).is_some()).await?;
+    let id = pause_id(&pause).ok_or_else(|| eyre!("missing pause ID in status: {pause}"))?;
+    ensure!(c.decide_pause("other", id, "skip").await? == 409);
     ensure!(id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    let mut malformed = pause.clone();
+    let run = pause
+        .get("run")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("missing run ID in status: {pause}"))?;
     for bad in [
         "0",
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "+0000000000000000000000000000000",
     ] {
-        malformed["pause"]["id"] = json!(bad);
-        ensure!(c.decide(&malformed, "skip").await? == 400);
+        ensure!(c.decide_pause(run, bad, "skip").await? == 400);
     }
     ensure!(c.decide(&pause, "skip").await? == 204);
     ensure!(c.decide(&pause, "skip").await? == 204);
@@ -219,12 +226,14 @@ async fn guarded_upload_then_changed_source_skip_and_stop() -> Result<()> {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
     gzip.write_all(READ)?;
     fs::write(sub.join("b.fastq.gz"), gzip.finish()?)?;
-    let second = c.until(|v| v["completed"] == 2).await?;
-    ensure!(second["unresolved"] == 1);
+    let second = c
+        .until(|v| v.get("completed").and_then(Value::as_u64) == Some(2))
+        .await?;
+    ensure!(second.get("unresolved").and_then(Value::as_u64) == Some(1));
     fs::write(&staging, [READ, READ, READ].concat())?;
     fs::rename(&staging, &first)?;
-    let next = c.until(|v| v["pause"]["id"].is_string()).await?;
-    ensure!(next["pause"] != pause["pause"]);
+    let next = c.until(|v| pause_id(v).is_some()).await?;
+    ensure!(next.get("pause") != pause.get("pause"));
     ensure!(c.decide(&pause, "skip").await? == 204);
     ensure!(c.decide(&next, "stop").await? == 204);
     let stopped = timeout(Duration::from_secs(3), task).await???;
@@ -300,13 +309,21 @@ async fn checked_counts_do_not_override_an_open_handle_change() -> Result<()> {
     .await?;
     fs::write(c.run.settings.input.join("a.fastq"), READ)?;
     let running = tokio::spawn(c.create().await?.run());
-    let pause = c.until(|v| v["pause"]["id"].is_string()).await?;
-    let saved = &pause["pause"];
+    let pause = c.until(|v| pause_id(v).is_some()).await?;
+    let saved = pause
+        .get("pause")
+        .ok_or_else(|| eyre!("missing pause in status: {pause}"))?;
     ensure!(
-        saved["reason"] == "PossiblyAccepted" && saved["failure"]["SourceChanged"].is_object(),
+        saved.get("reason").and_then(Value::as_str) == Some("PossiblyAccepted")
+            && saved
+                .pointer("/failure/SourceChanged")
+                .is_some_and(Value::is_object),
         "{saved}"
     );
-    ensure!(saved["last"]["complete"] == true && pause["completed"] == 0);
+    ensure!(
+        saved.pointer("/last/complete").and_then(Value::as_bool) == Some(true)
+            && pause.get("completed").and_then(Value::as_u64) == Some(0)
+    );
     ensure!(c.decide(&pause, "stop").await? == 204);
     ensure!(
         running.await??.unresolved == 1 && c.receiver.ingestion_status().processed.reads() == 1
@@ -376,8 +393,11 @@ async fn held_response() -> Result<(Live, Arc<Notify>)> {
 async fn interrupt_after_acceptance_recovers_without_the_receiver_or_source() -> Result<()> {
     let (mut c, release) = held_response().await?;
     let running = tokio::spawn(c.create().await?.run());
-    c.until(|v| v["active"]["count"] == 0 && c.receiver.ingestion_status().processed.reads() == 1)
-        .await?;
+    c.until(|v| {
+        v.pointer("/active/count").and_then(Value::as_u64) == Some(0)
+            && c.receiver.ingestion_status().processed.reads() == 1
+    })
+    .await?;
     running.abort();
     ensure!(running.await.is_err_and(|e| e.is_cancelled()));
     release.notify_one();
@@ -401,7 +421,7 @@ async fn interrupt_after_acceptance_recovers_without_the_receiver_or_source() ->
     ));
     let retained = String::from(pause.id);
     let task = tokio::spawn(saved.run());
-    let status = c.until(|v| v["pause"]["id"] == retained).await?;
+    let status = c.until(|v| pause_id(v) == Some(retained.as_str())).await?;
     ensure!(c.decide(&status, "stop").await? == 204);
     let stopped = timeout(Duration::from_secs(3), task).await???;
     ensure!(stopped.stopped && stopped.completed == 0 && stopped.unresolved == 1);
@@ -415,21 +435,28 @@ async fn real_acceptance_without_any_visible_receipt_stays_paused() -> Result<()
     let running = tokio::spawn(c.create().await?.run());
     let active = c
         .until(|v| {
-            v["active"]["attempt"].is_u64() && c.receiver.ingestion_status().processed.reads() == 1
+            v.pointer("/active/attempt")
+                .and_then(Value::as_u64)
+                .is_some()
+                && c.receiver.ingestion_status().processed.reads() == 1
         })
         .await?;
-    let id = active["active"]["attempt"]
-        .as_u64()
+    let id = active
+        .pointer("/active/attempt")
+        .and_then(Value::as_u64)
         .ok_or_else(|| eyre!("missing attempt"))?;
     ensure!(
-        active["pause"].is_null()
-            && active["active"]["count"] == 0
-            && active["active"]["last"].is_null()
+        active.get("pause") == Some(&Value::Null)
+            && active.pointer("/active/count").and_then(Value::as_u64) == Some(0)
+            && active.pointer("/active/last") == Some(&Value::Null)
     );
     let addr = &c.run.settings.control_address;
     let (code, page) = http(addr, TOKEN, "/status?attempts=true", None).await?;
     ensure!(
-        code == 200 && page["attempts"][0]["id"] == id && page["attempts"][0]["state"] == "Active"
+        code == 200
+            && page.pointer("/attempts/0/id").and_then(Value::as_u64) == Some(id)
+            && page.pointer("/attempts/0/state").and_then(Value::as_str) == Some("Active"),
+        "active attempt missing from HTTP {code}: {page}"
     );
     let (code, older) = http(
         addr,
@@ -438,22 +465,31 @@ async fn real_acceptance_without_any_visible_receipt_stays_paused() -> Result<()
         None,
     )
     .await?;
-    ensure!(code == 200 && older["attempts"] == json!([]));
+    ensure!(code == 200 && older.get("attempts") == Some(&json!([])));
     let (code, receipts) = http(addr, TOKEN, &format!("/status?attempt={id}"), None).await?;
-    ensure!(code == 200 && receipts["receipts"] == json!([]));
+    ensure!(code == 200 && receipts.get("receipts") == Some(&json!([])));
     release.notify_one();
 
-    let pause = c.until(|v| v["pause"]["id"].is_string()).await?;
-    let saved = &pause["pause"];
-    ensure!(pause["active"].is_null() && saved["attempt"] == id);
-    ensure!(saved["count"] == 0 && saved["last"].is_null() && pause["completed"] == 0);
+    let pause = c.until(|v| pause_id(v).is_some()).await?;
+    let saved = pause
+        .get("pause")
+        .ok_or_else(|| eyre!("missing pause in status: {pause}"))?;
+    ensure!(
+        pause.get("active") == Some(&Value::Null)
+            && saved.get("attempt").and_then(Value::as_u64) == Some(id)
+    );
+    ensure!(
+        saved.get("count").and_then(Value::as_u64) == Some(0)
+            && saved.get("last") == Some(&Value::Null)
+            && pause.get("completed").and_then(Value::as_u64) == Some(0)
+    );
     ensure!(c.receiver.ingestion_status().processed.reads() == 1);
     running.abort();
     ensure!(running.await.is_err());
     let recovered = c.open().await?;
-    ensure!(serde_json::to_value(&recovered.status().pause)? == pause["pause"]);
+    ensure!(&serde_json::to_value(&recovered.status().pause)? == saved);
     let running = tokio::spawn(recovered.run());
-    c.until(|v| v["pause"]["id"].is_string()).await?;
+    c.until(|v| pause_id(v).is_some()).await?;
     ensure!(c.decide(&pause, "stop").await? == 204);
     ensure!(running.await??.stopped && c.receiver.ingestion_status().processed.reads() == 1);
     Ok(())
@@ -469,19 +505,20 @@ async fn replaced_receiver_rejects_guard_without_replay() -> Result<()> {
     fs::write(c.run.settings.input.join("a.fastq"), READ)?;
     fs::write(c.run.settings.input.join("b.fastq"), READ)?;
     let running = tokio::spawn(c.open().await?.run());
-    let pause = c.until(|v| v["pause"]["id"].is_string()).await?;
-    ensure!(pause["completed"] == 0 && pause["unresolved"] == 1);
+    let pause = c.until(|v| pause_id(v).is_some()).await?;
+    ensure!(
+        pause.get("completed").and_then(Value::as_u64) == Some(0)
+            && pause.get("unresolved").and_then(Value::as_u64) == Some(1)
+    );
     ensure!(
         http(
             &c.run.settings.control_address,
             "bad",
             &format!(
                 "/pauses/{}/decision",
-                pause["pause"]["id"]
-                    .as_str()
-                    .ok_or_else(|| eyre!("no pause"))?
+                pause_id(&pause).ok_or_else(|| eyre!("missing pause ID in status: {pause}"))?
             ),
-            Some(json!({"action":"skip","run":pause["run"]}))
+            Some(json!({"action":"skip","run":pause.get("run")}))
         )
         .await?
         .0 == 401
@@ -497,7 +534,8 @@ async fn completed_history_cannot_silently_describe_an_empty_replacement() -> Re
     let mut c = Live::new().await?;
     fs::write(c.run.settings.input.join("a.fastq"), READ)?;
     let running = tokio::spawn(c.create().await?.run());
-    c.until(|v| v["completed"] == 1).await?;
+    c.until(|v| v.get("completed").and_then(Value::as_u64) == Some(1))
+        .await?;
     running.abort();
     ensure!(running.await.is_err());
     c.disconnect().await?;
@@ -532,30 +570,47 @@ async fn changes_restart_quiet_time_and_vanished_files_leave_the_queue() -> Resu
     let transient = input.join("transient.fastq");
     fs::write(&a, READ)?;
     let running = tokio::spawn(c.create().await?.run());
-    c.until(|v| v["pending"] == 1).await?;
+    c.until(|v| v.get("pending").and_then(Value::as_u64) == Some(1))
+        .await?;
 
     advance(45).await;
     fs::write(&a, [READ, READ].concat())?;
     fs::write(&b, READ)?;
-    c.until(|v| v["pending"] == 2).await?;
+    c.until(|v| v.get("pending").and_then(Value::as_u64) == Some(2))
+        .await?;
     advance(20).await;
     // A third arrival proves a scan finished after the original deadline.
     fs::write(&transient, READ)?;
     let status = c
-        .until(|v| v["pending"] == 3 || v["completed"] != 0)
+        .until(|v| {
+            v.get("pending").and_then(Value::as_u64) == Some(3)
+                || v.get("completed").and_then(Value::as_u64) != Some(0)
+        })
         .await?;
-    ensure!(status["completed"] == 0 && c.receiver.ingestion_status().processed.reads() == 0);
+    ensure!(
+        status.get("completed").and_then(Value::as_u64) == Some(0)
+            && c.receiver.ingestion_status().processed.reads() == 0
+    );
     fs::remove_file(&transient)?;
-    c.until(|v| v["pending"] == 2).await?;
+    c.until(|v| v.get("pending").and_then(Value::as_u64) == Some(2))
+        .await?;
 
     advance(50).await;
-    c.until(|v| v["completed"] == 2 && v["pending"] == 0)
-        .await?;
+    c.until(|v| {
+        v.get("completed").and_then(Value::as_u64) == Some(2)
+            && v.get("pending").and_then(Value::as_u64) == Some(0)
+    })
+    .await?;
     running.abort();
     ensure!(running.await.is_err_and(|e| e.is_cancelled()));
     let saved = c.open().await?;
     let attempts = saved.attempts(None)?;
-    ensure!(attempts.len() == 2 && attempts[0].path == b && attempts[1].path == a);
+    let [second, first] = attempts.as_slice() else {
+        return Err(eyre!(
+            "expected two completed attempts in delivery order: {attempts:?}"
+        ));
+    };
+    ensure!(second.path == b && first.path == a);
     ensure!(c.receiver.ingestion_status().processed.reads() == 3);
     Ok(())
 }
@@ -568,21 +623,36 @@ async fn only_a_known_unsent_attempt_can_retry_on_reconnection() -> Result<()> {
     let path = c.run.settings.input.join("a.fastq");
     fs::write(&path, READ)?;
     let task = tokio::spawn(watcher.run());
-    let unsent = c.until(|s| s["unsent"] == 1).await?;
-    ensure!(unsent["pause"].is_null() && unsent["last_unsent"][0]["path"] == json!(path));
+    let unsent = c
+        .until(|s| s.get("unsent").and_then(Value::as_u64) == Some(1))
+        .await?;
+    ensure!(
+        unsent.get("pause") == Some(&Value::Null)
+            && unsent.pointer("/last_unsent/0/path") == Some(&json!(path))
+    );
     ensure!(c.receiver.ingestion_status().processed.reads() == 0);
 
     // Restore the original cumulative receiver; recheck the file, not a saved reader.
     fs::write(&path, [READ, READ].concat())?;
     c.serve(c.receiver.clone()).await?;
     advance(5).await;
-    let delivered = c.until(|s| s["completed"] == 1).await?;
-    ensure!(delivered["unsent"] == 1 && delivered["unresolved"] == 0);
+    let delivered = c
+        .until(|s| s.get("completed").and_then(Value::as_u64) == Some(1))
+        .await?;
+    ensure!(
+        delivered.get("unsent").and_then(Value::as_u64) == Some(1)
+            && delivered.get("unresolved").and_then(Value::as_u64) == Some(0)
+    );
     ensure!(c.receiver.ingestion_status().processed.reads() == 2);
     fs::rename(&path, c.run.settings.input.join("renamed.fastq"))?;
-    let pause = c.until(|s| s["pause"].is_object()).await?;
-    ensure!(pause["pause"]["reason"] == "ChangedSincePriorObservation");
-    ensure!(pause["pause"].get("attempt").is_none());
+    let pause = c
+        .until(|s| s.get("pause").is_some_and(Value::is_object))
+        .await?;
+    ensure!(
+        pause.pointer("/pause/reason").and_then(Value::as_str)
+            == Some("ChangedSincePriorObservation")
+    );
+    ensure!(pause.pointer("/pause/attempt").is_none());
     ensure!(c.decide(&pause, "stop").await? == 204 && task.await??.stopped);
     ensure!(c.open().await?.attempts(None)?.len() == 2);
     Ok(())
@@ -609,17 +679,26 @@ async fn files_published_during_upload_are_reconciled_before_the_next_attempt() 
     let input = &c.run.settings.input;
     fs::write(input.join("a.fastq"), READ)?;
     let task = tokio::spawn(c.create().await?.run());
-    c.until(|s| s["active"].is_object()).await?;
+    c.until(|s| s.get("active").is_some_and(Value::is_object))
+        .await?;
     let next = input.join("b.fastq");
     fs::write(input.join("b.part"), [READ, READ].concat())?;
     fs::rename(input.join("b.part"), &next)?;
     fs::hard_link(&next, input.join("c.fastq"))?;
     release.notify_one();
-    c.until(|s| s["completed"] == 1 && s["active"].is_object())
-        .await?;
+    c.until(|s| {
+        s.get("completed").and_then(Value::as_u64) == Some(1)
+            && s.get("active").is_some_and(Value::is_object)
+    })
+    .await?;
     release.notify_one();
-    let pause = c.until(|s| s["pause"].is_object()).await?;
-    ensure!(pause["completed"] == 2 && pause["pause"]["path"] == json!(input.join("c.fastq")));
+    let pause = c
+        .until(|s| s.get("pause").is_some_and(Value::is_object))
+        .await?;
+    ensure!(
+        pause.get("completed").and_then(Value::as_u64) == Some(2)
+            && pause.pointer("/pause/path") == Some(&json!(input.join("c.fastq")))
+    );
     ensure!(c.receiver.ingestion_status().processed.reads() == 3);
     ensure!(c.decide(&pause, "stop").await? == 204 && task.await??.stopped);
     Ok(())
@@ -633,15 +712,19 @@ async fn a_scan_keeps_every_changed_observation_across_skip_and_restart() -> Res
     fs::write(&a, READ)?;
     fs::write(&b, READ)?;
     let initial = tokio::spawn(c.create().await?.run());
-    c.until(|v| v["completed"] == 2).await?;
+    c.until(|v| v.get("completed").and_then(Value::as_u64) == Some(2))
+        .await?;
     initial.abort();
     ensure!(initial.await.is_err());
     fs::write(&a, [])?;
     fs::write(&b, [READ, READ].concat())?;
     fs::write(c.run.settings.input.join("c.fastq"), READ)?;
     let running = tokio::spawn(c.open().await?.run());
-    let first = c.until(|v| v["pause"]["id"].is_string()).await?;
-    ensure!(first["pause"]["observed"]["len"] == 0 && first["pause"]["path"] == json!(a));
+    let first = c.until(|v| pause_id(v).is_some()).await?;
+    ensure!(
+        first.pointer("/pause/observed/len").and_then(Value::as_u64) == Some(0)
+            && first.pointer("/pause/path") == Some(&json!(a))
+    );
     fs::rename(&b, c.run.root.join("moved-away"))?;
     running.abort();
     ensure!(running.await.is_err());
@@ -651,8 +734,11 @@ async fn a_scan_keeps_every_changed_observation_across_skip_and_restart() -> Res
         "a second observation was lost"
     );
     let task = tokio::spawn(reopened.run());
-    let status = c.until(|v| v["pause"]["id"].is_string()).await?;
-    ensure!(status["pause"] == first["pause"]);
+    let status = c.until(|v| pause_id(v).is_some()).await?;
+    let current = status
+        .get("pause")
+        .ok_or_else(|| eyre!("missing pause in status: {status}"))?;
+    ensure!(first.get("pause") == Some(current));
     let (code, history) = http(
         &c.run.settings.control_address,
         TOKEN,
@@ -661,22 +747,34 @@ async fn a_scan_keeps_every_changed_observation_across_skip_and_restart() -> Res
     )
     .await?;
     ensure!(code == 200 && status.get("pauses").is_none());
-    let pauses = history["pauses"]
-        .as_array()
-        .ok_or_else(|| eyre!("missing pauses"))?;
-    ensure!(pauses.len() == 2 && pauses[1] == status["pause"]);
+    let pauses = history
+        .get("pauses")
+        .and_then(Value::as_array)
+        .ok_or_else(|| eyre!("missing pause history: {history}"))?;
+    let [later, earlier] = pauses.as_slice() else {
+        return Err(eyre!("expected two recorded pauses: {history}"));
+    };
+    ensure!(earlier == current);
     for pause in pauses {
-        ensure!(pause["reason"] == "ChangedSincePriorObservation" && pause["observed"].is_object());
+        ensure!(
+            pause.get("reason").and_then(Value::as_str) == Some("ChangedSincePriorObservation")
+                && pause.get("observed").is_some_and(Value::is_object)
+        );
         for field in ["attempt", "count", "last", "receipts", "failure"] {
             ensure!(pause.get(field).is_none());
         }
     }
-    let mut premature = status.clone();
-    let later = &pauses[0];
-    premature["pause"] = later.clone();
-    ensure!(c.decide(&premature, "skip").await? == 409);
+    let run = status
+        .get("run")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("missing run ID in status: {status}"))?;
+    let later_id = later
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("missing ID in later pause: {later}"))?;
+    ensure!(c.decide_pause(run, later_id, "skip").await? == 409);
     ensure!(c.decide(&first, "skip").await? == 204);
-    let second = c.until(|v| v["pause"] == *later).await?;
+    let second = c.until(|v| v.get("pause") == Some(later)).await?;
     ensure!(c.decide(&second, "stop").await? == 204);
     ensure!(task.await??.unresolved == 2 && c.receiver.ingestion_status().processed.reads() == 2);
     ensure!(c.open().await?.status().stopped);
@@ -688,7 +786,9 @@ async fn skip_on_reopen_verifies_the_ingestion_before_scanning() -> Result<()> {
     let mut c = Live::new().await?;
     fs::write(c.run.settings.input.join("bad.fastq"), b"not a FASTQ\n")?;
     let task = tokio::spawn(c.create().await?.run());
-    let pause = c.until(|v| v["pause"].is_object()).await?;
+    let pause = c
+        .until(|v| v.get("pause").is_some_and(Value::is_object))
+        .await?;
     task.abort();
     ensure!(task.await.is_err_and(|e| e.is_cancelled()));
 
@@ -697,7 +797,7 @@ async fn skip_on_reopen_verifies_the_ingestion_before_scanning() -> Result<()> {
     c.serve(other.clone()).await?;
     fs::remove_dir_all(&c.run.settings.input)?;
     let task = tokio::spawn(c.open().await?.run());
-    c.until(|v| v["pause"] == pause["pause"]).await?;
+    c.until(|v| v.get("pause") == pause.get("pause")).await?;
     ensure!(c.decide(&pause, "skip").await? == 204);
     let result = timeout(Duration::from_secs(3), task).await??;
     ensure!(
@@ -706,7 +806,11 @@ async fn skip_on_reopen_verifies_the_ingestion_before_scanning() -> Result<()> {
     );
     let saved = c.open().await?;
     ensure!(saved.status().pause.is_none() && saved.status().unresolved == 1);
-    ensure!(saved.pauses(None)?[0].action == Some(UploadRecoveryAction::Skip));
+    let pauses = saved.pauses(None)?;
+    let first = pauses
+        .first()
+        .ok_or_else(|| eyre!("missing skipped pause"))?;
+    ensure!(first.action == Some(UploadRecoveryAction::Skip));
     Ok(())
 }
 
@@ -716,19 +820,27 @@ async fn paused_storage_failure_keeps_only_the_last_confirmed_summary() -> Resul
     let input = &c.run.settings.input;
     fs::write(input.join("a.fastq"), READ)?;
     let task = tokio::spawn(c.create().await?.run());
-    c.until(|v| v["completed"] == 1).await?;
+    c.until(|v| v.get("completed").and_then(Value::as_u64) == Some(1))
+        .await?;
     fs::write(input.join("a.fastq"), [])?;
-    let pause = c.until(|v| v["pause"].is_object()).await?;
+    let pause = c
+        .until(|v| v.get("pause").is_some_and(Value::is_object))
+        .await?;
 
     let address = &c.run.settings.control_address;
-    let id = pause["pause"]["id"]
-        .as_str()
-        .ok_or_else(|| eyre!("no pause ID"))?;
+    let id = pause_id(&pause).ok_or_else(|| eyre!("missing pause ID in status: {pause}"))?;
+    let run = pause
+        .get("run")
+        .ok_or_else(|| eyre!("missing run ID in status: {pause}"))?;
     let (code, page) = http(address, TOKEN, &format!("/status?pause={id}"), None).await?;
-    ensure!(code == 200 && page["run"] == pause["run"] && page["pause"] == pause["pause"]);
+    ensure!(code == 200 && page.get("run") == Some(run) && page.get("pause") == pause.get("pause"));
     let (code, page) = http(address, TOKEN, "/status?attempt=2&offset=1", None).await?;
-    ensure!(code == 200 && page["run"] == pause["run"] && page["offset"] == 1);
-    ensure!(page["receipts"] == json!([{"reads":1, "bases":4, "complete":true}]));
+    ensure!(
+        code == 200
+            && page.get("run") == Some(run)
+            && page.get("offset").and_then(Value::as_u64) == Some(1)
+    );
+    ensure!(page.get("receipts") == Some(&json!([{"reads":1, "bases":4, "complete":true}])));
     for query in [
         "before=2",
         "pauses=true&attempt=2",
@@ -755,8 +867,13 @@ async fn paused_storage_failure_keeps_only_the_last_confirmed_summary() -> Resul
     fs::rename(&checkpoint, &displaced)?;
     ensure!(c.decide(&pause, "stop").await? == 503);
     fs::rename(displaced, checkpoint)?;
-    let blocked = c.until(|v| v["blocked"].is_string()).await?;
-    ensure!(blocked["pause"] == pause["pause"] && blocked["stopped"] == false);
+    let blocked = c
+        .until(|v| v.get("blocked").is_some_and(Value::is_string))
+        .await?;
+    ensure!(
+        blocked.get("pause") == pause.get("pause")
+            && blocked.get("stopped").and_then(Value::as_bool) == Some(false)
+    );
     ensure!(c.decide(&pause, "skip").await? == 503);
     ensure!(http(address, TOKEN, "/status?attempts=true", None).await?.0 == 503);
     ensure!(fs::read(&journal)? == original);
@@ -764,7 +881,7 @@ async fn paused_storage_failure_keeps_only_the_last_confirmed_summary() -> Resul
     task.abort();
     ensure!(task.await.is_err_and(|e| e.is_cancelled()));
     let task = tokio::spawn(c.open().await?.run());
-    c.until(|v| v["pause"] == pause["pause"] && v["blocked"].is_null())
+    c.until(|v| v.get("pause") == pause.get("pause") && v.get("blocked") == Some(&Value::Null))
         .await?;
     ensure!(c.decide(&pause, "stop").await? == 204 && task.await??.stopped);
     Ok(())
@@ -776,7 +893,8 @@ async fn oversized_scan_does_not_record_a_partial_group() -> Result<()> {
     let a = c.run.settings.input.join("a.fastq");
     fs::write(&a, READ)?;
     let running = tokio::spawn(c.create().await?.run());
-    c.until(|v| v["completed"] == 1).await?;
+    c.until(|v| v.get("completed").and_then(Value::as_u64) == Some(1))
+        .await?;
     running.abort();
     ensure!(running.await.is_err());
     let path = c.run.dir.join("journal");

@@ -1,16 +1,18 @@
 //! Configuration precedence through the public binary and Flight upload seams.
 
-use std::{
-    env,
+use core::{
     fmt::Write,
-    fs,
-    io::Cursor,
     net::SocketAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+use std::{
+    env, fs,
+    io::Cursor,
     panic::catch_unwind,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axylph::{Client, Limits, Progress};
@@ -623,7 +625,8 @@ async fn missing_sample_generates_different_names_and_accepts_flight_uploads() -
     let directory = test_directory()?;
     let outcome = async {
         let mut names = Vec::new();
-        for args in [&[][..], &["serve"][..]] {
+        let invocations: [&[&str]; 2] = [&[], &["serve"]];
+        for args in invocations {
             let mut child = binary(&directory, args, &[("AXYLPH_LISTEN", "127.0.0.1:0")])
                 .spawn()?;
             let outcome = async {
@@ -640,7 +643,10 @@ async fn missing_sample_generates_different_names_and_accepts_flight_uploads() -
                 .and_then(|result| result.wrap_err("kill/reap generated-sample receiver"));
             preserve_failure(outcome, cleanup)?;
         }
-        ensure!(names[0] != names[1], "separate runs reused generated sample name: {names:?}");
+        let [default, explicit] = names.as_slice() else {
+            bail!("expected one sample name per invocation: {names:?}");
+        };
+        ensure!(default != explicit, "separate runs reused generated sample name: {names:?}");
         Ok(())
     }.await;
     preserve_failure(

@@ -4,17 +4,14 @@
 #[path = "support/watch_live.rs"]
 mod live;
 
+use core::{cmp::Reverse, fmt::Write, future::IntoFuture, iter, time::Duration};
 use std::{
-    fmt::Write,
-    fs,
-    future::IntoFuture,
-    io,
+    fs, io,
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt, symlink},
     },
     path::PathBuf,
-    time::Duration,
 };
 
 use axylph::{
@@ -90,7 +87,7 @@ impl Run {
         .replace("TOKEN", &token);
         let mut log = String::new();
         let mut hash = crc32fast::Hasher::new();
-        let rows = std::iter::once(header.as_str()).chain(records.iter().map(AsRef::as_ref));
+        let rows = iter::once(header.as_str()).chain(records.iter().map(AsRef::as_ref));
         for (row, record) in rows.enumerate() {
             let payload = format!("[{row},{record}]");
             hash.update(payload.as_bytes());
@@ -173,12 +170,14 @@ async fn create_locks_a_new_run_and_open_needs_neither_receiver_nor_input() -> R
         .expect("journal header must be checksum-prefixed");
 
     let (row, header): (u64, Value) = serde_json::from_str(body)?;
-    ensure!(row == 0 && header["version"] == 6);
-    ensure!(header["ingestion"] == serde_json::to_value(receiver.ingestion_id()?)?);
+    ensure!(row == 0 && header.get("version") == Some(&Value::from(6)));
+    ensure!(header.get("ingestion") == Some(&serde_json::to_value(receiver.ingestion_id()?)?));
     let input = fs::metadata(&s.input)?;
-    ensure!(header["input_identity"] == serde_json::to_value((input.dev(), input.ino()))?);
-    ensure!(header["settings"] == serde_json::to_value(&s)?);
-    ensure!(header["run"] == watcher.status().run);
+    ensure!(
+        header.get("input_identity") == Some(&serde_json::to_value((input.dev(), input.ino()))?)
+    );
+    ensure!(header.get("settings") == Some(&serde_json::to_value(&s)?));
+    ensure!(header.get("run") == Some(&Value::from(watcher.status().run.as_str())));
 
     let checkpoint = fs::read_to_string(run.dir.join("checkpoint"))?;
     ensure!(checkpoint.len() == 77 && checkpoint == run.mark(&log, 1)?);
@@ -461,7 +460,12 @@ async fn missing_torn_or_wrong_identity_checkpoints_are_never_reconstructed() ->
     fs::rename(&cp, &orphan)?;
     ensure!(FastqWatcher::open(&run.dir).await.is_err() && !cp.try_exists()?);
     for n in [0, 1, 76] {
-        let partial = &mark[..n];
+        let partial = mark.get(..n).ok_or_else(|| {
+            eyre!(
+                "checkpoint too short for truncation at {n}: {} bytes",
+                mark.len()
+            )
+        })?;
         fs::write(&cp, partial)?;
         ensure!(FastqWatcher::open(&run.dir).await.is_err() && fs::read(&cp)? == partial);
     }
@@ -643,21 +647,34 @@ async fn summary_cursors_are_exclusive_and_independent_of_later_decisions() -> R
     );
 
     let mut attempts = saved.attempts(None)?;
-    ensure!(attempts.len() == 8 && attempts[0].state == AttemptState::Completed);
-    ensure!(attempts[1].state == AttemptState::NotSent("connection refused".into()));
-    ensure!(saved.receipts(attempts[1].id, 0)? == Some(vec![]));
-    attempts.extend(saved.attempts(Some(attempts[7].id))?);
-    ensure!(attempts.len() == 12 && attempts.is_sorted_by_key(|a| std::cmp::Reverse(a.id)));
-    ensure!(saved.attempts(Some(attempts[11].id))?.is_empty());
+    let [completed, unsent, .., cursor] = attempts.as_slice() else {
+        bail!("expected completed and unsent attempts followed by older attempts: {attempts:?}");
+    };
+    ensure!(attempts.len() == 8 && completed.state == AttemptState::Completed);
+    ensure!(unsent.state == AttemptState::NotSent("connection refused".into()));
+    ensure!(saved.receipts(unsent.id, 0)? == Some(vec![]));
+    attempts.extend(saved.attempts(Some(cursor.id))?);
+    ensure!(attempts.len() == 12 && attempts.is_sorted_by_key(|a| Reverse(a.id)));
+    let oldest = attempts
+        .last()
+        .ok_or_else(|| eyre!("expected an oldest attempt"))?;
+    ensure!(saved.attempts(Some(oldest.id))?.is_empty());
 
     let mut pauses = saved.pauses(None)?;
     ensure!(pauses.len() == 8);
-    pauses.extend(saved.pauses(Some(pauses[7].id))?);
-    ensure!(pauses.len() == 10 && saved.pauses(Some(pauses[9].id))?.is_empty());
+    let cursor = pauses
+        .last()
+        .ok_or_else(|| eyre!("expected a pause cursor"))?;
+    pauses.extend(saved.pauses(Some(cursor.id))?);
+    ensure!(pauses.len() == 10);
+    let oldest = pauses
+        .last()
+        .ok_or_else(|| eyre!("expected an oldest pause"))?;
+    ensure!(saved.pauses(Some(oldest.id))?.is_empty());
     let order = pauses.iter().map(|pause| pause.observed.ino);
     ensure!(order.eq((10..20).rev()));
 
-    for (pause, attempt) in pauses.iter().zip(&attempts[2..]) {
+    for (pause, attempt) in pauses.iter().zip(attempts.iter().skip(2)) {
         ensure!(pause.action == Some(UploadRecoveryAction::Skip));
         ensure!(
             attempt.state == AttemptState::PossiblyAccepted(pause.id) && attempt.path == pause.path
@@ -703,8 +720,11 @@ async fn receipt_pages_cross_bookmarks_and_replay_transactions() -> Result<()> {
     for offset in [0_u64, 1, 63, 64, 65, 480, 511, 512, 520, 521, u64::MAX] {
         let start = usize::try_from(offset.min(521))?;
         let end = start.saturating_add(64).min(receipts.len());
+        let expected = receipts.get(start..end).ok_or_else(|| {
+            eyre!("invalid expected receipt range {start}..{end} for offset {offset}")
+        })?;
         ensure!(
-            saved.receipts(only.id, offset)?.as_deref() == Some(&receipts[start..end]),
+            saved.receipts(only.id, offset)?.as_deref() == Some(expected),
             "offset {offset}"
         );
     }
@@ -716,7 +736,11 @@ async fn an_inspection_storage_failure_requires_a_validated_reopen() -> Result<(
     let run = Run::new()?;
     let log = run.save(&[ATTEMPT, BATCH, EOF, COMPLETED], 5)?;
     let saved = FastqWatcher::open(&run.dir).await?;
-    let id = saved.attempts(None)?[0].id;
+    let attempts = saved.attempts(None)?;
+    let id = attempts
+        .first()
+        .ok_or_else(|| eyre!("missing completed attempt"))?
+        .id;
     let path = run.dir.join("journal");
     // Same size, same inode. A lookup must check the checksum even for the
     // receipt it skips on the way to the requested offset.

@@ -1,6 +1,7 @@
 //! Public finish-command regressions against bounded loopback HTTP peers.
 
-use std::{fs, path::Path, process::Output, time::Duration};
+use core::{future::Future, time::Duration};
+use std::{fs, path::Path, process::Output};
 
 use color_eyre::eyre::{Result, WrapErr, ensure};
 use tokio::{
@@ -64,10 +65,8 @@ fn response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
 }
 
 async fn run_reply(
-    directory: &Path,
+    cli: impl Future<Output = Result<Output>>,
     listener: TcpListener,
-    args: &[&str],
-    environment: &[(&str, &str)],
     wire: &[u8],
     keep_open: bool,
 ) -> Result<Output> {
@@ -79,7 +78,7 @@ async fn run_reply(
         // EOF instead of respecting HTTP framing will hit output's bounded timeout.
         Ok::<_, color_eyre::Report>(keep_open.then_some(stream))
     });
-    let (result, peer) = tokio::join!(output(directory, args, environment), peer);
+    let (result, peer) = tokio::join!(cli, peer);
     let result = result?;
     peer.wrap_err_with(|| {
         format!(
@@ -95,10 +94,8 @@ async fn finish_reply(directory: &Path, wire: &[u8], keep_open: bool) -> Result<
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     run_reply(
-        directory,
+        output(directory, &["finish", "--server", &endpoint], &[]),
         listener,
-        &["finish", "--server", &endpoint],
-        &[],
         wire,
         keep_open,
     )
@@ -146,10 +143,12 @@ async fn plain_display_finish_preserves_exact_json_without_terminal_output() -> 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let result = run_reply(
-            &directory,
+            output(
+                &directory,
+                &["--display", "plain", "finish", "--server", &endpoint],
+                &[],
+            ),
             listener,
-            &["--display", "plain", "finish", "--server", &endpoint],
-            &[],
             &response("200 OK", "application/json", SNAPSHOT),
             true,
         )
@@ -205,10 +204,8 @@ async fn piped_finish_resolves_display_sources_without_changing_json_or_emitting
             let mut args = flags.to_vec();
             args.extend(["finish", "--server", &endpoint]);
             let result = run_reply(
-                &directory,
+                output(&directory, &args, environment),
                 listener,
-                &args,
-                environment,
                 &response("200 OK", "application/json", SNAPSHOT),
                 true,
             )
@@ -324,7 +321,7 @@ async fn finish_server_precedence_ignores_inactive_semantic_configuration() -> R
             } else if source == "environment" {
                 environment.push(("AXYLPH_SERVER", &endpoint));
             }
-            let result = run_reply(&directory, listener, &args, &environment, &response("200 OK", "application/json", SNAPSHOT), true).await.wrap_err(source)?;
+            let result = run_reply(output(&directory, &args, &environment), listener, &response("200 OK", "application/json", SNAPSHOT), true).await.wrap_err(source)?;
             ensure!(result.status.code() == Some(0) && result.stdout == format!("{SNAPSHOT}\n").as_bytes(), "{source}: finish must use its active server only; stderr: {}", String::from_utf8_lossy(&result.stderr));
         }
         Ok(())
