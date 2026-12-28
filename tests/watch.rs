@@ -1,6 +1,9 @@
 //! Saved runs through the public watcher API, real Flight discovery and on-disk history.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "support/watch_live.rs"]
+mod live;
+
 use std::{
     fmt::Write,
     fs,
@@ -120,11 +123,7 @@ impl Run {
     }
 }
 
-#[tokio::test]
-async fn create_locks_a_new_run_and_open_needs_neither_receiver_nor_input() -> Result<()> {
-    let mut run = Run::new()?;
-    let s = &mut run.settings;
-    fs::write(s.input.join("present.fastq"), b"@a\nACGT\n+\nIIII\n")?;
+fn receiver(limits: Limits) -> Result<Receiver> {
     let sketch = ReadSketcher::new(
         SketchParams {
             c: 1,
@@ -134,7 +133,15 @@ async fn create_locks_a_new_run_and_open_needs_neither_receiver_nor_input() -> R
         "watch".to_owned(),
         None,
     )?;
-    let receiver = Receiver::new(s.limits, sketch);
+    Ok(Receiver::new(limits, sketch))
+}
+
+#[tokio::test]
+async fn create_locks_a_new_run_and_open_needs_neither_receiver_nor_input() -> Result<()> {
+    let mut run = Run::new()?;
+    let s = &mut run.settings;
+    fs::write(s.input.join("present.fastq"), b"@a\nACGT\n+\nIIII\n")?;
+    let receiver = receiver(s.limits)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     s.server = format!("http://{}", listener.local_addr()?);
     let watcher = tokio::select! {
@@ -718,7 +725,10 @@ async fn an_inspection_storage_failure_requires_a_validated_reopen() -> Result<(
     fs::write(&path, log)?;
     ensure!(saved.status().completed == 1);
     ensure!(saved.attempts(None).is_err() && saved.receipts(id, 0).is_err());
-    drop(saved);
+    ensure!(matches!(
+        timeout(DEADLINE, saved.run()).await?,
+        Err(WatchError::History(_))
+    ));
     let reopened = FastqWatcher::open(&run.dir).await?;
     ensure!(
         reopened

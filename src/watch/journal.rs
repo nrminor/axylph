@@ -183,7 +183,7 @@ impl Journal {
         Err(invalid("journal disagrees with its durable checkpoint"))
     }
 
-    fn check_checkpoint(&self) -> io::Result<()> {
+    pub(super) fn check_checkpoint(&self) -> io::Result<()> {
         if self.checkpoint_current()? {
             Ok(())
         } else {
@@ -238,7 +238,24 @@ impl Journal {
         self.log.sync_all()
     }
 
+    // Leave arithmetic room for recovery. This cannot reserve physical disk space.
+    pub(super) fn check_capacity(&self, rows: u64) -> io::Result<()> {
+        if self.end.bytes.saturating_add(rows.saturating_mul(FRAME)) > MAX_BYTES {
+            return Err(invalid("journal file-offset limit reached"));
+        }
+        Ok(())
+    }
+
     pub(super) fn append(&mut self, record: &Record) -> io::Result<()> {
+        match record {
+            // Intent, first batch receipt, complete receipt, outcome and decision.
+            Record::Attempt(_) => self.check_capacity(5)?,
+            Record::Changed(changes) => {
+                let count = u64::try_from(changes.len()).map_err(io::Error::other)?;
+                self.check_capacity(count.saturating_add(1))?;
+            }
+            _ => {}
+        }
         self.check_checkpoint()?;
         self.write(record)?;
         if !matches!(record, Record::Receipt(_)) {

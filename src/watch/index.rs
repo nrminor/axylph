@@ -82,7 +82,7 @@ impl HistoryIndex {
         .map_err(io::Error::other)
     }
 
-    fn seen(&self, o: &Observation) -> io::Result<bool> {
+    pub(super) fn seen(&self, o: &Observation) -> io::Result<bool> {
         let mut sql = self
             .db
             .prepare_cached("SELECT stamp FROM paths WHERE path=?1")

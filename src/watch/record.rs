@@ -1,10 +1,12 @@
 //! Stable observations, upload outcomes and operator decisions shared by recording and replay.
-use super::{UploadPauseId, WatchSettings, random_id, unix_path};
+use super::{UploadPauseId, WatchSettings, invalid, random_id, unix_path};
 use crate::Progress;
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt, io,
-    os::unix::ffi::OsStrExt,
+    fmt,
+    fs::Metadata,
+    io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
     str::FromStr,
 };
@@ -26,6 +28,19 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    pub(super) fn read(m: &Metadata) -> io::Result<Self> {
+        if !m.is_file() {
+            return Err(invalid("expected a regular FASTQ file"));
+        }
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+
     pub(super) const fn identity(self) -> (u64, u64) {
         (self.dev, self.ino)
     }
@@ -37,7 +52,7 @@ impl FileStamp {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Observation {
     #[serde(with = "unix_path")]
@@ -176,6 +191,7 @@ pub enum UploadFailure {
     SourceUnavailable(String),
 }
 
+#[derive(Serialize)]
 pub(super) struct RecordedUpload {
     pub(super) observation: Observation,
     pub(super) attempt: UploadAttemptId,

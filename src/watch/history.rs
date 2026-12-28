@@ -156,6 +156,8 @@ impl FastqWatcher {
                 } else {
                     self.queued.pop_front()
                 };
+                self.waiting.clear();
+                self.status.pending = 0;
             }
         }
         Ok(())
@@ -169,8 +171,9 @@ impl FastqWatcher {
                 self.index.remember(&upload.observation)?;
                 self.status.completed = self.status.completed.saturating_add(1);
             }
-            UploadOutcome::NotSent(_) => {
+            UploadOutcome::NotSent(reason) => {
                 self.status.unsent = self.status.unsent.saturating_add(1);
+                self.last_unsent = Some((upload.observation, reason));
             }
             UploadOutcome::PossiblyAccepted { pause, cause } => {
                 self.publish_pause(
@@ -214,6 +217,10 @@ impl FastqWatcher {
 }
 
 impl FastqWatcher {
+    pub(super) fn block(&self, err: &io::Error) {
+        self.blocked.get_or_init(|| (err.kind(), err.to_string()));
+    }
+
     fn inspect<T>(&self, query: impl FnOnce(&HistoryIndex) -> io::Result<T>) -> io::Result<T> {
         if let Some((kind, message)) = self.blocked.get() {
             return Err(io::Error::new(
@@ -221,9 +228,7 @@ impl FastqWatcher {
                 format!("reopen saved run: {message}"),
             ));
         }
-        query(&self.index).inspect_err(|err| {
-            self.blocked.get_or_init(|| (err.kind(), err.to_string()));
-        })
+        query(&self.index).inspect_err(|err| self.block(err))
     }
 
     /// Look up one retained pause. An unknown ID returns `None`.

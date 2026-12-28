@@ -40,10 +40,13 @@
 !/src/session.rs
 !/src/watch.rs
 !/src/watch/
+!/src/watch/control.rs
+!/src/watch/discovery.rs
 !/src/watch/history.rs
 !/src/watch/index.rs
 !/src/watch/journal.rs
 !/src/watch/record.rs
+!/src/watch/run.rs
 !/tests/
 !/tests/transfer.rs
 !/tests/ingestion_identity.rs
@@ -52,6 +55,7 @@
 !/tests/accumulation.rs
 !/tests/profiling.rs
 !/tests/support/
+!/tests/support/watch_live.rs
 !/tests/support/profile_oracle.rs
 !/tests/support/finish_tests.rs
 !/tests/fixtures/

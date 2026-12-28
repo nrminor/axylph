@@ -1,8 +1,11 @@
-//! Construction and offline recovery for local FASTQ watcher runs.
+//! Exclusive ownership, operation and offline recovery of local FASTQ watcher runs.
+mod control;
+mod discovery;
 mod history;
 mod index;
 mod journal;
 mod record;
+mod run;
 
 use crate::{Client, IngestionId, Limits};
 use index::HistoryIndex;
@@ -11,11 +14,11 @@ pub use record::{
     AttemptState, FileStamp, UploadAttempt, UploadAttemptId, UploadFailure, UploadPause,
     UploadPauseCause, UploadRecoveryAction,
 };
-use record::{RecordedUpload, UploadOutcome};
+use record::{Observation, RecordedUpload, UploadOutcome};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::OnceCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File},
     io::{self, Read},
     net::SocketAddr,
@@ -24,8 +27,10 @@ use std::{
     time::Duration,
 };
 use tokio::task::spawn_blocking;
+use tokio::time::Instant;
 
-/// Why a saved run could not be created or opened.
+/// Why a watcher could not start or continue. Delivery uncertainty is instead
+/// retained as an [`UploadPause`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WatchError {
@@ -35,6 +40,17 @@ pub enum WatchError {
     /// The receiver could not confirm its ingestion identity.
     #[error("could not verify receiver: {0}")]
     Receiver(#[source] crate::Error),
+    /// Saved completions and skips must not be applied to another sample.
+    #[error("receiver ingestion changed from {expected:?} to {actual:?}; refusing to resume")]
+    ReceiverChanged {
+        /// Ingestion recorded at creation.
+        expected: IngestionId,
+        /// Ingestion returned by the current receiver.
+        actual: IngestionId,
+    },
+    /// The loopback operator interface could not start or continue.
+    #[error("watch control: {0}")]
+    Control(#[source] io::Error),
     /// The input tree could not be reconciled or opened safely.
     #[error("watch input {path:?}: {source}")]
     Input {
@@ -184,7 +200,7 @@ impl WatchSettings {
         Ok(())
     }
 
-    fn check_token(&self, input_identity: (u64, u64)) -> io::Result<()> {
+    fn authorization(&self, input_identity: (u64, u64)) -> io::Result<String> {
         let file = regular_file(&self.control_token_file)?;
         let m = file.metadata()?;
         if m.mode() & 0o077 != 0 || m.nlink() != 1 {
@@ -207,7 +223,7 @@ impl WatchSettings {
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid("expected a 64-hex-digit token"));
         }
-        Ok(())
+        Ok(format!("Bearer {token}"))
     }
 }
 
@@ -359,21 +375,25 @@ pub struct WatchStatus {
     pub unsent: usize,
 }
 
-/// Exclusive, offline access to a saved watcher run on local macOS or Linux storage.
+/// Exclusive ownership of a saved watcher run on local macOS or Linux storage.
 ///
-/// Neither constructor scans the input or uploads reads. Drop the owner to
+/// Only [`Self::run`] scans the input or uploads reads. Drop the owner to
 /// release its locks. The saved run is not a backup of the receiver's sample.
 /// Keep the directory in place: its checkpoint identifies the original journal.
 /// Restoring both files to an earlier state cannot be detected locally.
 ///
-/// An inspection storage error blocks indexed queries until a validated reopen.
+/// An inspection storage error blocks uploads and indexed queries until a validated reopen.
 /// The last confirmed [`Self::status`] remains available.
 pub struct FastqWatcher {
     header: Header,
+    authorization: String,
     journal: Journal,
     status: WatchStatus,
     index: HistoryIndex,
     active: Option<RecordedUpload>,
+    source: Option<File>,
+    last_unsent: Option<(Observation, String)>,
+    waiting: BTreeMap<PathBuf, (FileStamp, Instant)>,
     // Remaining changes in a single bounded scan record, in path order.
     queued: VecDeque<UploadPause>,
     blocked: OnceCell<(io::ErrorKind, String)>,
@@ -424,21 +444,19 @@ impl FastqWatcher {
     ) -> Result<Self, WatchError> {
         settings.validate().map_err(WatchError::Settings)?;
         let dir = std::path::absolute(dir)?;
-        let (settings, input_identity) = spawn_blocking(move || {
-            let input = File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&settings.input)
+        let (settings, input_identity, authorization) = spawn_blocking(move || {
+            let input = settings
+                .open_input()
                 .and_then(|file| file.metadata())
                 .map_err(|source| WatchError::Input {
                     path: settings.input.clone(),
                     source,
                 })?;
             let identity = (input.dev(), input.ino());
-            settings
-                .check_token(identity)
+            let authorization = settings
+                .authorization(identity)
                 .map_err(WatchError::Settings)?;
-            Ok::<_, WatchError>((settings, identity))
+            Ok::<_, WatchError>((settings, identity, authorization))
         })
         .await
         .map_err(io::Error::other)??;
@@ -457,13 +475,13 @@ impl FastqWatcher {
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
             let mut journal = Journal::acquire(dir, true)?;
             journal.start(&header)?;
-            Self::new(header, journal)
+            Self::new(header, authorization, journal)
         })
         .await
         .map_err(io::Error::other)?
     }
 
-    fn new(header: Header, journal: Journal) -> Result<Self, WatchError> {
+    fn new(header: Header, authorization: String, journal: Journal) -> Result<Self, WatchError> {
         let status = WatchStatus {
             run: header.run.clone(),
             control_address: header.settings.control_address.clone(),
@@ -476,10 +494,14 @@ impl FastqWatcher {
         };
         Ok(Self {
             header,
+            authorization,
             journal,
             status,
             index: HistoryIndex::new()?,
             active: None,
+            source: None,
+            last_unsent: None,
+            waiting: BTreeMap::new(),
             queued: VecDeque::new(),
             blocked: OnceCell::new(),
         })
@@ -499,11 +521,11 @@ impl FastqWatcher {
             let replay = |source| WatchError::Replay { row: 0, source };
             let (header, reader) = journal.header().map_err(replay)?;
             header.validate().map_err(replay)?;
-            header
+            let authorization = header
                 .settings
-                .check_token(header.input_identity)
+                .authorization(header.input_identity)
                 .map_err(WatchError::Settings)?;
-            let mut watcher = Self::new(header, journal)?;
+            let mut watcher = Self::new(header, authorization, journal)?;
             watcher.recover(reader)?;
             Ok::<_, WatchError>(watcher)
         })

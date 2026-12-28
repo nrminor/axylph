@@ -4,7 +4,8 @@
 //! [`Session`] adds periodic profiles; [`Receiver`] also supports sketch-only use.
 //! Neither interface retains raw reads or persists session state.
 //!
-//! On macOS and Linux, `FastqWatcher` creates and opens local upload histories.
+//! On macOS and Linux, `FastqWatcher` watches a directory for quiet FASTQ
+//! files and guards each upload against a change of receiver ingestion.
 //! The saved run records delivery state, not the receiver's scientific state.
 
 mod client;
