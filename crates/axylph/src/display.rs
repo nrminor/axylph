@@ -1,18 +1,37 @@
 //! Stderr-only presentation. No raw mode or alternate screen is used.
+
 #[cfg(feature = "hud")]
-use std::fmt::Write;
-use std::{
-    io::IsTerminal,
-    time::{Duration, Instant},
-};
+use core::fmt::Write;
+use core::{str::FromStr, time::Duration};
+use std::{io::IsTerminal, time::Instant};
 
-use crate::config::DisplayMode;
 use axylph::{Observation, Progress, SessionState};
-
+use clap::ValueEnum;
 #[cfg(feature = "hud")]
 use color_eyre::owo_colors::OwoColorize;
 #[cfg(feature = "hud")]
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+/// Terminal presentation preference.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    #[default]
+    /// Select interactive presentation when available.
+    Auto,
+    /// Use plain output.
+    Plain,
+}
+
+impl FromStr for DisplayMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> core::result::Result<Self, Self::Err> {
+        <Self as ValueEnum>::from_str(value, false)
+    }
+}
 
 /// Renders progress and diagnostics to stderr.
 pub struct Display {
@@ -178,53 +197,54 @@ pub struct StartupBanner<'a> {
 }
 
 #[cfg(feature = "hud")]
-fn banner_row_start(output: &mut String, label: &str, width: usize, color: bool) {
-    let arrow = "➜";
-    if color {
-        let _ = write!(output, "  {}  ", arrow.cyan());
-    } else {
-        let _ = write!(output, "  {arrow}  ");
-    }
-    let _ = write!(output, "{label:width$}  ");
+struct Banner {
+    output: String,
+    width: usize,
+    color: bool,
 }
 
 #[cfg(feature = "hud")]
-fn banner_row(
-    output: &mut String,
-    label: &str,
-    width: usize,
-    color: bool,
-    prefix: &str,
-    value: &str,
-) {
-    banner_row_start(output, label, width, color);
-    output.push_str(prefix);
-    for ch in value.chars() {
-        if ch.is_control() {
-            output.extend(ch.escape_default());
+impl Banner {
+    fn row_start(&mut self, label: &str) {
+        let arrow = "➜";
+        if self.color {
+            let _ = write!(self.output, "  {}  ", arrow.cyan());
         } else {
-            output.push(ch);
+            let _ = write!(self.output, "  {arrow}  ");
         }
+        let _ = write!(self.output, "{label:width$}  ", width = self.width);
     }
-    output.push('\n');
+
+    fn row(&mut self, label: &str, prefix: &str, value: &str) {
+        self.row_start(label);
+        self.output.push_str(prefix);
+        for ch in value.chars() {
+            if ch.is_control() {
+                self.output.extend(ch.escape_default());
+            } else {
+                self.output.push(ch);
+            }
+        }
+        self.output.push('\n');
+    }
 }
 
 #[cfg(feature = "hud")]
 fn startup_banner(info: &StartupBanner<'_>, color: bool) -> String {
     let heading = format!("AXYLPH v{}  ready", env!("CARGO_PKG_VERSION"));
-    let mut output = if color {
-        format!("\n  {}\n\n", heading.green().bold())
-    } else {
-        format!("\n  {heading}\n\n")
-    };
-    let width = if info.reference.is_some() { 10 } else { 7 };
-    banner_row(&mut output, "Local:", width, color, "http://", info.address);
-    banner_row(&mut output, "Sample:", width, color, "", info.sample);
-    banner_row(
-        &mut output,
-        "Mode:",
-        width,
+    let mut banner = Banner {
+        output: if color {
+            format!("\n  {}\n\n", heading.green().bold())
+        } else {
+            format!("\n  {heading}\n\n")
+        },
+        width: if info.reference.is_some() { 10 } else { 7 },
         color,
+    };
+    banner.row("Local:", "http://", info.address);
+    banner.row("Sample:", "", info.sample);
+    banner.row(
+        "Mode:",
         "",
         if info.reference.is_some() {
             "profiling"
@@ -233,30 +253,27 @@ fn startup_banner(info: &StartupBanner<'_>, color: bool) -> String {
         },
     );
     if let Some(reference) = info.reference {
-        banner_row(&mut output, "Reference:", width, color, "", reference);
+        banner.row("Reference:", "", reference);
     }
-    banner_row(&mut output, "Sketch:", width, color, "", info.sketch);
-    banner_row(
-        &mut output,
+    banner.row("Sketch:", "", info.sketch);
+    banner.row(
         "Config:",
-        width,
-        color,
         "",
         info.config.unwrap_or("defaults (no file loaded)"),
     );
     if let Some((workers, interval)) = info.profiling {
-        banner_row_start(&mut output, "Workers:", width, color);
-        let _ = writeln!(output, "{workers}");
-        banner_row_start(&mut output, "Refresh:", width, color);
-        let _ = writeln!(output, "{interval} ms");
+        banner.row_start("Workers:");
+        let _ = writeln!(banner.output, "{workers}");
+        banner.row_start("Refresh:");
+        let _ = writeln!(banner.output, "{interval} ms");
     }
     let hint = "Ctrl-C to stop / state is not saved";
     if color {
-        let _ = writeln!(output, "\n  {}", hint.dimmed());
+        let _ = writeln!(banner.output, "\n  {}", hint.dimmed());
     } else {
-        let _ = writeln!(output, "\n  {hint}");
+        let _ = writeln!(banner.output, "\n  {hint}");
     }
-    output
+    banner.output
 }
 
 #[cfg(feature = "hud")]
@@ -373,7 +390,7 @@ impl ServerStatus<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use core::time::Duration;
 
     use axylph::{Limits, Server, ServerSettings};
     use color_eyre::eyre::ensure;
@@ -387,7 +404,7 @@ mod tests {
     #[cfg(feature = "hud")]
     #[test]
     fn skipped_upload_progress_is_retained_for_drop_and_completion() {
-        let mut display = super::Display::new(crate::config::DisplayMode::Plain);
+        let mut display = super::Display::new(super::DisplayMode::Plain);
         let first = axylph::Progress {
             reads: 1,
             bases: 10,

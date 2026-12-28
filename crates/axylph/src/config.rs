@@ -1,19 +1,18 @@
 //! CLI and partial configuration resolution for the executable.
 
-use std::{
-    collections::BTreeMap, env, fs, net::SocketAddr, path::PathBuf, str::FromStr, time::SystemTime,
-};
+use core::{fmt, net::SocketAddr, str::FromStr, time::Duration};
+use std::{collections::BTreeMap, env, fs, path::PathBuf, time::SystemTime};
 
 use axylph::Limits;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use axylph::WatchSettings;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
 use sylph::read_sketch::{Deduplication, SketchParams};
 
-use crate::server;
+use crate::{display::DisplayMode, server};
 
 #[derive(Parser)]
 #[command(
@@ -251,10 +250,10 @@ impl WatchOptions {
     fn settings(
         self,
         input: PathBuf,
-        file: Self,
-        config: &std::path::Path,
+        config: LoadedConfig,
         limits: Limits,
     ) -> Result<WatchSettings> {
+        let file = config.file.watch.unwrap_or_default();
         let quiet_ms = optional(self.quiet_ms, "AXYLPH_WATCH_QUIET_MS", file.quiet_ms)?
             .ok_or_else(|| eyre!("watch requires --quiet-ms or watch.quiet_ms"))?;
         let control_address = optional(
@@ -269,6 +268,7 @@ impl WatchOptions {
             std::path::absolute(path)?
         } else if let Some(path) = file.control_token_file {
             config
+                .path
                 .parent()
                 .ok_or_else(|| eyre!("missing configuration directory"))?
                 .join(path)
@@ -290,8 +290,8 @@ impl WatchOptions {
                 file.server,
                 WatchSettings::DEFAULT_SERVER.to_owned(),
             )?,
-            quiet_period: std::time::Duration::from_millis(quiet_ms),
-            scan_interval: std::time::Duration::from_millis(scan_ms),
+            quiet_period: Duration::from_millis(quiet_ms),
+            scan_interval: Duration::from_millis(scan_ms),
             recursive: resolve(
                 self.recursive,
                 "AXYLPH_WATCH_RECURSIVE",
@@ -342,28 +342,9 @@ pub struct Resolved {
     pub display: DisplayMode,
 }
 
-/// Terminal presentation preference.
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum DisplayMode {
-    #[default]
-    /// Select interactive presentation when available.
-    Auto,
-    /// Use plain output.
-    Plain,
-}
-
-impl FromStr for DisplayMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        <Self as ValueEnum>::from_str(value, false)
-    }
-}
-
 fn environment<T: FromStr>(name: &str) -> Result<Option<T>>
 where
-    T::Err: std::fmt::Display,
+    T::Err: fmt::Display,
 {
     match env::var(name) {
         Ok(value) => value
@@ -387,7 +368,7 @@ fn generated_sample() -> Result<String> {
 // values do not prevent a valid explicit argument from taking effect.
 fn optional<T: FromStr>(arg: Option<T>, name: &str, file: Option<T>) -> Result<Option<T>>
 where
-    T::Err: std::fmt::Display,
+    T::Err: fmt::Display,
 {
     if arg.is_some() {
         return Ok(arg);
@@ -397,12 +378,18 @@ where
 
 fn resolve<T: FromStr>(arg: Option<T>, name: &str, file: Option<T>, default: T) -> Result<T>
 where
-    T::Err: std::fmt::Display,
+    T::Err: fmt::Display,
 {
     Ok(optional(arg, name, file)?.unwrap_or(default))
 }
 
-fn load(path: Option<PathBuf>) -> Result<(FileConfig, PathBuf, Option<PathBuf>)> {
+struct LoadedConfig {
+    file: FileConfig,
+    path: PathBuf,
+    loaded: bool,
+}
+
+fn load(path: Option<PathBuf>) -> Result<LoadedConfig> {
     let (path, implicit) = path.map_or_else(
         || {
             env::var_os("AXYLPH_CONFIG").map_or_else(
@@ -413,21 +400,21 @@ fn load(path: Option<PathBuf>) -> Result<(FileConfig, PathBuf, Option<PathBuf>)>
         |path| (path, false),
     );
     let path = std::path::absolute(path)?;
-    let (config, loaded) = match fs::read_to_string(&path) {
+    let (file, loaded) = match fs::read_to_string(&path) {
         Ok(text) => (
             toml::from_str(&text)
                 .wrap_err_with(|| format!("invalid configuration {}", path.display()))?,
-            Some(path.clone()),
+            true,
         ),
         Err(error) if implicit && error.kind() == std::io::ErrorKind::NotFound => {
-            (FileConfig::default(), None)
+            (FileConfig::default(), false)
         },
         Err(error) => {
             return Err(error)
                 .wrap_err_with(|| format!("could not read configuration {}", path.display()));
         },
     };
-    Ok((config, path, loaded))
+    Ok(LoadedConfig { file, path, loaded })
 }
 
 /// Choose a conservative default worker count for the host.
@@ -491,7 +478,7 @@ fn profiling(
         references.insert("startup".into(), path.clone());
     }
     let workers = workers.unwrap_or_else(worker_count);
-    let interval = std::time::Duration::from_millis(interval.unwrap_or(1000));
+    let interval = Duration::from_millis(interval.unwrap_or(1000));
     Ok(Some(server::Profiling::new(
         reference, references, workers, interval,
     )?))
@@ -514,14 +501,14 @@ pub fn parse() -> Result<Resolved> {
 }
 
 fn resolve_cli(cli: Cli) -> Result<Resolved> {
-    let (file, config_path, loaded_path) = load(cli.config.clone())?;
+    let config = load(cli.config.clone())?;
     let display = resolve(
         cli.display,
         "AXYLPH_DISPLAY",
-        file.display,
+        config.file.display,
         DisplayMode::Auto,
     )?;
-    let limits = batch_limits(&cli, &file)?;
+    let limits = batch_limits(&cli, &config.file)?;
     let command = match cli.command {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Some(CliCommand::Watch {
@@ -532,8 +519,7 @@ fn resolve_cli(cli: Cli) -> Result<Resolved> {
             if cli.serve.supplied() {
                 bail!("serve options cannot be used with watch");
             }
-            let settings =
-                options.settings(input, file.watch.unwrap_or_default(), &config_path, limits)?;
+            let settings = options.settings(input, config, limits)?;
             Command::Watch {
                 directory,
                 settings: Some(settings),
@@ -550,16 +536,16 @@ fn resolve_cli(cli: Cli) -> Result<Resolved> {
             }
             Command::Send {
                 path,
-                server: file.send.unwrap_or_default().resolve(server)?,
+                server: config.file.send.unwrap_or_default().resolve(server)?,
             }
         },
         Some(CliCommand::Schema) => Command::Schema,
         Some(CliCommand::Finish { server }) => Command::Finish {
-            server: file.finish.unwrap_or_default().resolve(server)?,
+            server: config.file.finish.unwrap_or_default().resolve(server)?,
         },
         Some(CliCommand::Serve) | None => {
-            let serve = file.serve.unwrap_or_default();
-            let profiling = profiling(&cli.serve, &serve, &config_path)?;
+            let serve = config.file.serve.unwrap_or_default();
+            let profiling = profiling(&cli.serve, &serve, &config.path)?;
             let sample = match optional(cli.serve.sample, "AXYLPH_SAMPLE", serve.sample)? {
                 Some(sample) => sample,
                 None => generated_sample()?,
@@ -601,7 +587,7 @@ fn resolve_cli(cli: Cli) -> Result<Resolved> {
                 params,
                 limits,
                 profiling,
-                config_path: loaded_path,
+                config_path: config.loaded.then_some(config.path),
             };
             Command::Serve(settings)
         },

@@ -1,9 +1,7 @@
 //! Executable-owned listeners and shutdown lifecycle.
 
-use std::{
-    collections::BTreeMap, net::SocketAddr, num::NonZeroUsize, path::PathBuf, pin::pin, sync::Arc,
-    time::Duration,
-};
+use core::{future, net::SocketAddr, num::NonZeroUsize, pin::pin, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use axylph::{Limits, Observation, Receiver, RefreshFailure, Server, ServerSettings};
 use color_eyre::eyre::{Result, WrapErr, eyre};
@@ -324,8 +322,11 @@ impl Profiling {
 /// # Errors
 /// Returns an error if initialization, serving, or shutdown fails.
 pub async fn run(settings: Settings, display: &mut Display) -> Result<()> {
-    let mut signals = Signals::new().wrap_err("install shutdown signals")?;
-    let mut drivers = JoinSet::new();
+    let signals = Signals::new().wrap_err("install shutdown signals")?;
+    let mut serving = Serving {
+        drivers: JoinSet::new(),
+        signals,
+    };
     let (result, drain) = {
         let owner = Owner::new(&settings).await?;
         let mut monitor = Monitor {
@@ -333,10 +334,10 @@ pub async fn run(settings: Settings, display: &mut Display) -> Result<()> {
             ingestion: None,
             refresh: None,
         };
-        let result = serve(&settings, &owner, &mut signals, &mut drivers, &mut monitor).await;
+        let result = serving.serve(&settings, &owner, &mut monitor).await;
         (result, owner.drain(&mut monitor).await)
     };
-    drivers.shutdown().await;
+    serving.drivers.shutdown().await;
 
     match (result, drain) {
         (Err(error), Err(drain)) => Err(error.wrap_err(format!("drain also failed: {drain:#}"))),
@@ -345,63 +346,69 @@ pub async fn run(settings: Settings, display: &mut Display) -> Result<()> {
     }
 }
 
-async fn serve(
-    settings: &Settings,
-    owner: &Owner,
-    signals: &mut Signals,
-    drivers: &mut JoinSet<Result<(), String>>,
-    monitor: &mut Monitor<'_>,
-) -> Result<()> {
-    let listener = tokio::select! {
-        biased;
-        signal = signals.wait() => {
-            signal?;
-            return Ok(());
-        },
-        listener = TcpListener::bind(settings.listen) => {
-            listener.wrap_err_with(|| format!("could not listen on {}", settings.listen))?
-        },
-    };
-    tokio::select! {
-        biased;
-        signal = signals.wait() => {
-            signal?;
-            return Ok(());
-        },
-        () = std::future::ready(()) => {},
-    };
-    startup(settings, monitor.display, &listener)?;
-    let router = owner.router(settings);
-    let mut observations = pin!(owner.observations().fuse());
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    loop {
+struct Serving {
+    drivers: JoinSet<Result<(), String>>,
+    signals: Signals,
+}
+
+impl Serving {
+    async fn serve(
+        &mut self,
+        settings: &Settings,
+        owner: &Owner,
+        monitor: &mut Monitor<'_>,
+    ) -> Result<()> {
+        let listener = tokio::select! {
+            biased;
+            signal = self.signals.wait() => {
+                signal?;
+                return Ok(());
+            },
+            listener = TcpListener::bind(settings.listen) => {
+                listener.wrap_err_with(|| format!("could not listen on {}", settings.listen))?
+            },
+        };
         tokio::select! {
             biased;
-            signal = signals.wait() => {
-                break signal;
+            signal = self.signals.wait() => {
+                signal?;
+                return Ok(());
             },
-            Some(result) = drivers.join_next(), if !drivers.is_empty() => {
-                match result {
-                    Ok(Ok(())) => {},
-                    Ok(Err(error)) => monitor.display.message(&format!("connection error: {error}")),
-                    Err(error) => monitor.display.message(&format!("connection task failed: {error}")),
+            () = future::ready(()) => {},
+        };
+        startup(settings, monitor.display, &listener)?;
+        let router = owner.router(settings);
+        let mut observations = pin!(owner.observations().fuse());
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                biased;
+                signal = self.signals.wait() => {
+                    break signal;
+                },
+                Some(result) = self.drivers.join_next(), if !self.drivers.is_empty() => {
+                    match result {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => monitor.display.message(&format!("connection error: {error}")),
+                        Err(error) => monitor.display.message(&format!("connection task failed: {error}")),
+                    }
+                },
+                Some(view) = observations.next() => {
+                    monitor.report(view.ingestion_error(), view.refresh_error());
                 }
-            },
-            Some(view) = observations.next() => {
-                monitor.report(view.ingestion_error(), view.refresh_error());
+                _ = tick.tick() => monitor.show(owner, ServerPhase::Listening),
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted.wrap_err("accept failed")?;
+                    let service = TowerToHyperService::new(router.clone());
+                    self.drivers.spawn(async move {
+                        let builder = Builder::new(TokioExecutor::new());
+                        builder
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await
+                            .map_err(|error| error.to_string())
+                    });
+                },
             }
-            _ = tick.tick() => monitor.show(owner, ServerPhase::Listening),
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.wrap_err("accept failed")?;
-                let service = TowerToHyperService::new(router.clone());
-                drivers.spawn(async move {
-                    let builder = Builder::new(TokioExecutor::new());
-                    builder
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await
-                        .map_err(|error| error.to_string())
-                });
-            },
         }
     }
 }
@@ -486,6 +493,8 @@ fn plain_startup(settings: &Settings, display: &Display, listener: &TcpListener)
 
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
+
     #[test]
     fn profiling_requires_positive_workers_and_interval() {
         assert!(
@@ -493,7 +502,7 @@ mod tests {
                 Some("reference".into()),
                 std::collections::BTreeMap::new(),
                 0,
-                std::time::Duration::from_secs(1)
+                Duration::from_secs(1)
             )
             .is_err()
         );
@@ -502,7 +511,7 @@ mod tests {
                 Some("reference".into()),
                 std::collections::BTreeMap::new(),
                 1,
-                std::time::Duration::ZERO
+                Duration::ZERO
             )
             .is_err()
         );
@@ -511,7 +520,7 @@ mod tests {
                 Some("reference".into()),
                 std::collections::BTreeMap::new(),
                 1,
-                std::time::Duration::from_millis(1)
+                Duration::from_millis(1)
             )
             .is_ok()
         );
