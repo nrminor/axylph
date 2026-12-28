@@ -1,0 +1,122 @@
+name: Traits review
+
+on:
+  # Optional automatic review: first authorize this event in Actions policy.
+  # pull_request_target:
+  #   branches: [main]
+  #   types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: traits-review-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+
+jobs:
+  review:
+    if: >-
+      vars.TRAITS_REVIEW_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Resolve PR revisions
+        id: revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
+            base=$EVENT_BASE
+            head=$EVENT_HEAD
+          else
+            [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+            revision=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" \
+              --jq 'select(.state == "open" and .base.ref == "main") | [.base.sha, .head.sha] | @tsv')
+            read -r base head <<< "$revision"
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]
+          printf 'base=%s\nhead=%s\n' "$base" "$head" >> "$GITHUB_OUTPUT"
+
+      - name: Check out trusted reviewer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.revisions.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch PR objects without checkout
+        env:
+          HEAD_SHA: ${{ steps.revisions.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
+        run: git -c credential.helper='!gh auth git-credential' fetch --no-tags origin "$HEAD_SHA"
+
+      - name: Install pinned tooling
+        uses: jdx/mise-action@fc42bcc7ddbf51124c30f95a877a0c5168a3bfde # v5.2.1
+        with:
+          version: "2026.10.22"
+          bootstrap: false
+
+      - name: Build trusted reviewer without credentials
+        run: mise exec -- cargo build --locked --manifest-path tools/traits-rs-experimental/Cargo.toml --target-dir tools/traits-rs-experimental/target
+
+      - name: Review PR source
+        id: review
+        env:
+          BASE_SHA: ${{ steps.revisions.outputs.base }}
+          HEAD_SHA: ${{ steps.revisions.outputs.head }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -o pipefail
+          : "${CLOUDFLARE_ACCOUNT_ID:?Set the Actions variable CLOUDFLARE_ACCOUNT_ID}"
+          : "${CLOUDFLARE_API_TOKEN:?Set the Actions secret CLOUDFLARE_API_TOKEN}"
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
+          result=0
+          mise run review:traits:ci 2>&1 | tee "$RUNNER_TEMP/traits.log" || result=$?
+          echo "::${token}::"
+          exit "$result"
+
+      - name: Publish PR revision status
+        if: always() && steps.revisions.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.revisions.outputs.head }}
+          JOB_STATUS: ${{ job.status }}
+          REVIEW_EXIT: ${{ steps.review.outputs.review_exit }}
+        run: |
+          case "$JOB_STATUS:$REVIEW_EXIT" in
+            success:0) state=success; description="No findings" ;;
+            failure:1)
+              # A runtime startup failure can also exit 1, but has no completed report.
+              if grep -Eq '^Traits reviewed [0-9]+ files: [1-9][0-9]* findings\.$' "$RUNNER_TEMP/traits.log"; then
+                state=failure; description="Advisory findings require review"
+              else
+                state=error; description="Reviewer did not finish"
+              fi ;;
+            *) state=error; description="Review incomplete; inspect the workflow log" ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state="$state" -f context=traits-review -f description="$description" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            printf '### Traits: %s\n\n' "$description"
+            if [[ $state != error ]]; then
+              # Render only finding locations and counts, as indented code, never model responses.
+              awk '/: lines [0-9]+–[0-9]+: |^Traits reviewed [0-9]+ files: / {print "    " substr($0,1,360)}' "$RUNNER_TEMP/traits.log"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

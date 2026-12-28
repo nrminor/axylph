@@ -16,6 +16,7 @@ mr-boxington = "2.1.0"
 "github:bahdotsh/wrkflw" = "0.8.0"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
 "github:deterministic-machines/deslop-please" = "0.2.0"
+"github:dmno-dev/varlock" = { version = "1.26.0", version_prefix = "varlock@" }
 "cargo:bacon" = "3.24.0"
 
 [env]
@@ -27,11 +28,16 @@ RUSTDOCFLAGS = "-D warnings"
 
 # Keep single commands and dependencies here. Put multi-command scripts in .mise/tasks/.
 [tasks]
-check = { description = "Verify the workspace, schema and shell tasks", depends = [
+check = { description = "Verify the workspace, Rust reviewer and shell tasks without model credentials", depends = [
   "check:rust",
+  "check:traits-rust",
   "check:shell",
 ] }
 "check:shell" = { description = "Check Bash tasks", depends = ["lint:shell", "fmt:check:shell"] }
+"review:credentials:account" = { description = "Store the Clef account ID in macOS Keychain using a prompt", run = "varlock keychain set CLOUDFLARE_ACCOUNT_ID --project axylph --profile local", interactive = true }
+"review:credentials:token" = { description = "Store the Clef token in macOS Keychain using a masked prompt", run = "varlock keychain set CLOUDFLARE_API_TOKEN --project axylph --profile local", interactive = true }
+"review:credentials:check" = { description = "Validate Clef credentials locally without inference", run = "varlock load --path tools/traits-rs-experimental/ --agent" }
+"traits:proxy" = { description = "Start the Clef-only Varlock session (reads Keychain)", run = "varlock proxy start --path tools/traits-rs-experimental/.env.schema", interactive = true }
 
 build = { alias = "b", description = "Build the Rust workspace", run = "cargo build --locked --workspace" }
 test = { description = "Run Rust workspace tests and doctests", run = "cargo test --locked --workspace" }
@@ -39,19 +45,24 @@ test = { description = "Run Rust workspace tests and doctests", run = "cargo tes
 "check:compile" = { description = "Check every Rust workspace target without linking", run = "cargo check --locked --workspace --all-targets --all-features" }
 nextest = { description = "Run workspace tests with all features", run = "cargo nextest run --locked --workspace --all-features --no-tests=fail" }
 "doc:rust" = { description = "Check Rust documentation with all features", run = "cargo doc --locked --workspace --no-deps --all-features" }
+"test:traits-rust" = { description = "Test the isolated Rust reviewer offline", run = "cargo test --locked --manifest-path tools/traits-rs-experimental/Cargo.toml" }
 
-fmt = { description = "Format project files", depends = ["fmt:rust", "fmt:shell"] }
+fmt = { description = "Format project files", depends = ["fmt:rust", "fmt:traits-rust", "fmt:shell"] }
 "fmt:rust" = { description = "Format the Rust workspace", run = "cargo fmt --all" }
+"fmt:traits-rust" = { description = "Format the Rust reviewer", run = "cargo fmt --manifest-path tools/traits-rs-experimental/Cargo.toml" }
 "fmt:shell" = { description = "Format Bash tasks", run = "shfmt -i 2 -w .mise/tasks" }
 "fmt:check" = { description = "Check project formatting", depends = [
   "fmt:check:rust",
+  "fmt:check:traits-rust",
   "fmt:check:shell",
 ] }
 "fmt:check:rust" = { description = "Check Rust workspace formatting", run = "cargo fmt --all -- --check" }
+"fmt:check:traits-rust" = { description = "Check Rust reviewer formatting", run = "cargo fmt --manifest-path tools/traits-rs-experimental/Cargo.toml -- --check" }
 "fmt:check:shell" = { description = "Check Bash formatting", run = "shfmt -i 2 -d .mise/tasks" }
 
-lint = { description = "Run Clippy and ShellCheck", depends = ["lint:rust", "lint:shell"] }
+lint = { description = "Run Clippy and ShellCheck", depends = ["lint:rust", "lint:traits-rust", "lint:shell"] }
 "lint:rust" = { description = "Run Clippy across workspace targets", run = "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings" }
+"lint:traits-rust" = { description = "Run Clippy on the isolated reviewer", run = "cargo clippy --locked --manifest-path tools/traits-rs-experimental/Cargo.toml --all-targets -- -D warnings" }
 "lint:shell" = { description = "Lint Bash tasks", run = "find .mise/tasks -type f -name '*.sh' -exec shellcheck {} +" }
 
 "mbx:tui" = { alias = "mt", description = "Inspect shared Rust build and scheduler activity", run = "mbx tui" }

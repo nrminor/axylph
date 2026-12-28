@@ -160,6 +160,38 @@ checksum_source = "mise-versions"
 url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-aarch64-apple-darwin-v0.2.0.tar.gz"
 url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/806387696"
 
+[[tools."github:dmno-dev/varlock"]]
+version = "1.26.0"
+backend = "github:dmno-dev/varlock"
+specifiers = ["1.26.0"]
+
+[tools."github:dmno-dev/varlock".options]
+version_prefix = "varlock@"
+
+[tools."github:dmno-dev/varlock"."platforms.linux-arm64"]
+checksum = "sha256:304f51828ba941c03d24efa77c4a4bcff0998237ba67a819f27996c32d5551cd"
+checksum_source = "mise-versions"
+url = "https://github.com/dmno-dev/varlock/releases/download/varlock%401.26.0/varlock-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/dmno-dev/varlock/releases/assets/853735681"
+
+[tools."github:dmno-dev/varlock"."platforms.linux-x64"]
+checksum = "sha256:8800bc47a14b7e4372295ff079b943ee73c5ff95da48be1b08afdcb9b6ceba03"
+checksum_source = "mise-versions"
+url = "https://github.com/dmno-dev/varlock/releases/download/varlock%401.26.0/varlock-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/dmno-dev/varlock/releases/assets/853735680"
+
+[tools."github:dmno-dev/varlock"."platforms.macos-arm64"]
+checksum = "sha256:76f668c4776f7481b3545cf6b148ae6f0643a75a2f54c12dfcc20175e0c0e849"
+checksum_source = "mise-versions"
+url = "https://github.com/dmno-dev/varlock/releases/download/varlock%401.26.0/varlock-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/dmno-dev/varlock/releases/assets/853735684"
+
+[tools."github:dmno-dev/varlock"."platforms.macos-x64"]
+checksum = "sha256:9ad4829fc96d24b02188879809248b01348839fefc44698857228714da164d05"
+checksum_source = "mise-versions"
+url = "https://github.com/dmno-dev/varlock/releases/download/varlock%401.26.0/varlock-macos-x64.tar.gz"
+url_api = "https://api.github.com/repos/dmno-dev/varlock/releases/assets/853735879"
+
 [[tools.mr-boxington]]
 version = "2.1.0"
 backend = "packslip:github.com/jdx/mr-boxington"

@@ -73,7 +73,14 @@ fn main() -> Result<()> {
         eprintln!("No .jj workspace: checking Rust syntax only, not local tracking");
         None
     };
-    inspect_sources(Path::new("crates"), tracked.as_deref())
+    for path in [
+        "crates",
+        "tools/traits-rs-experimental/src",
+        "tools/traits-rs-experimental/tests",
+    ] {
+        inspect_sources(Path::new(path), tracked.as_deref())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
