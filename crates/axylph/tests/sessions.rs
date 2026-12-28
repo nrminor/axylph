@@ -2,6 +2,7 @@
 use core::{fmt::Write, future, mem::DropGuard, num::NonZeroUsize, time::Duration};
 use std::{collections::BTreeMap, io::Cursor, path::Path, sync::Arc};
 
+use axum::body::{Body, to_bytes};
 use axylph::{
     Client, Error, Limits, ProfileSnapshot, Server, Session, SessionBuilder, SessionId,
     SessionState,
@@ -11,6 +12,7 @@ use futures_util::{FutureExt, StreamExt};
 use hyper::{Request, StatusCode, service::Service};
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use sylph::{
     profile::{ProfileError, ProfileOptions, Profiler},
     read_sketch::SketchParams,
@@ -149,6 +151,20 @@ fn a_failed_worker_stops_admission_and_publishes_its_cause_without_a_waiter() ->
         );
         let change = server.end_session(id).await;
         ensure!(matches!(change, Err(Error::SessionTask(error)) if Arc::ptr_eq(cause, &error)));
+
+        let app = TowerToHyperService::new(server.router());
+        let response = app
+            .call(Request::get("/profile").body(Body::empty())?)
+            .await?;
+        let bytes = to_bytes(response.into_body(), 4096).await?;
+        let profile: Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            profile.pointer("/status/ingestion_error")
+                == Some(&json!({
+                    "code": "session_task", "message": "session task failed"
+                }))
+        );
+
         ensure!(matches!(server.finish().await, Err(error) if Arc::ptr_eq(&error, failure)));
         ensure!(matches!(server.shutdown().await, Err(error) if Arc::ptr_eq(&error, failure)));
         Ok(())
@@ -166,7 +182,7 @@ async fn an_outer_path_parameter_cannot_turn_start_into_handoff() -> Result<()> 
     let request = |uri: String| {
         Request::post(uri)
             .header("content-type", "application/json")
-            .body(axum::body::Body::from(r#"{"reference":"B"}"#))
+            .body(Body::from(r#"{"reference":"B"}"#))
     };
 
     // Axum includes captures from the parent router, even on POST /sessions.
