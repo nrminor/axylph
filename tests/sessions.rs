@@ -1,5 +1,8 @@
 //! Session construction and the lifetime of one sample across distinct analyses.
-use std::{fmt::Write, io::Cursor, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, fmt::Write, io::Cursor, num::NonZeroUsize, path::Path, sync::Arc,
+    time::Duration,
+};
 
 use axylph::{
     Client, Error, Limits, ProfileSnapshot, Server, ServerSettings, Session, SessionBuilder,
@@ -7,6 +10,8 @@ use axylph::{
 };
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures_util::{FutureExt, StreamExt};
+use hyper::{Request, StatusCode, service::Service};
+use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use sylph::{
     profile::{ProfileError, ProfileOptions, Profiler},
@@ -57,6 +62,32 @@ fn server() -> Result<Server> {
         refresh_interval: Duration::from_secs(60),
         profiler: None,
     })?)
+}
+
+#[tokio::test]
+async fn an_outer_path_parameter_cannot_turn_start_into_handoff() -> Result<()> {
+    let server = server()?;
+    let a = server.start_session(load("reference.syldb")?).await?;
+    let database = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profile/b.syldb");
+    let router =
+        server.router_with_references(BTreeMap::from([("B".into(), database)]), NonZeroUsize::MIN);
+    let app = TowerToHyperService::new(axum::Router::new().nest("/samples/{sample}", router));
+    let request = |uri: String| {
+        Request::post(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"reference":"B"}"#))
+    };
+
+    // Axum includes captures from the parent router, even on POST /sessions.
+    let start = app.call(request(format!("/samples/{a}/sessions"))?).await?;
+    ensure!(start.status() == StatusCode::CONFLICT && server.current().session_id() == Some(a));
+    let handoff = app
+        .call(request(format!("/samples/other/sessions/{a}/handoff"))?)
+        .await?;
+    ensure!(handoff.status() == StatusCode::OK && server.current().reference() == Some("B"));
+    server.shutdown().await?;
+    drop(server);
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,12 +1,12 @@
 //! A server owns one accumulator. Each analysis owns one immutable profiler.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 
 use futures_util::{
     FutureExt, Stream, TryFutureExt,
     future::{BoxFuture, Shared},
 };
 use sylph::{
-    profile::{ProfileError, Profiler},
+    profile::{ProfileError, ProfileOptions, Profiler},
     read_sketch::{ReadSketcher, SketchParams},
 };
 use tokio::{
@@ -101,6 +101,29 @@ impl Server {
             .merge(crate::http::router(Arc::clone(&self.control)))
     }
 
+    /// Opt into remote session management on a trusted listener. Only these
+    /// operator-provided local databases can be selected by HTTP requests.
+    ///
+    /// Between uploads, send `{"reference":"name"}` to `POST /sessions` to start
+    /// or `POST /sessions/{id}/handoff` to switch. Use the current `session.id`
+    /// from `GET /profile`. `DELETE /sessions/{id}` ends profiling, not ingestion.
+    ///
+    /// Allow memory for both databases during a handoff. If the new profile
+    /// fails, the previous session stays active.
+    /// After a disconnect or a conflict (409), check `GET /profile` before retrying:
+    /// an accepted change can complete without the client.
+    pub fn router_with_references(
+        &self,
+        references: BTreeMap<String, PathBuf>,
+        workers: NonZeroUsize,
+    ) -> axum::Router {
+        self.router().merge(crate::http::sessions(
+            Arc::clone(&self.control),
+            references,
+            workers,
+        ))
+    }
+
     /// Begin profiling an idle sample and publish the first result.
     ///
     /// # Errors
@@ -168,10 +191,16 @@ pub struct Control {
 }
 
 // A missing `from` requires an idle sample. Ending a session always names it.
-enum Change {
+pub enum Change {
     Profile {
         from: Option<SessionId>,
         profiler: Profiler,
+    },
+    Open {
+        from: Option<SessionId>,
+        name: Arc<str>,
+        path: PathBuf,
+        workers: NonZeroUsize,
     },
     End(SessionId),
 }
@@ -179,7 +208,7 @@ enum Change {
 impl Change {
     const fn expected(&self) -> Option<SessionId> {
         match self {
-            Self::Profile { from, .. } => *from,
+            Self::Profile { from, .. } | Self::Open { from, .. } => *from,
             Self::End(id) => Some(*id),
         }
     }
@@ -226,7 +255,7 @@ impl Control {
             .ok_or(Error::NoSession)
     }
 
-    async fn change(&self, change: Change) -> Result<Arc<Observation>, Error> {
+    pub(crate) async fn change(&self, change: Change) -> Result<Arc<Observation>, Error> {
         let permit = Arc::clone(&self.slot)
             .try_acquire_owned()
             .map_err(|_| Error::SessionBusy)?;
@@ -252,6 +281,7 @@ impl Ingestion {
         &self,
         expected: Option<SessionId>,
         snapshot: Option<Arc<ProfileSnapshot>>,
+        reference: Option<Arc<str>>,
     ) -> Result<Arc<Observation>, Error> {
         let mut result = Err(Error::SessionBusy);
         self.observations.send_if_modified(|obs| {
@@ -267,7 +297,7 @@ impl Ingestion {
             }
             let view = Arc::make_mut(obs);
             view.session_id = snapshot.as_ref().map(|s| s.session_id);
-            view.reference = None;
+            view.reference = reference;
             view.snapshot = snapshot;
             view.refresh_error = None;
             result = Ok(Arc::clone(obs));
@@ -432,21 +462,33 @@ impl Worker {
         let sample = &self.ingestion;
         let expected = change.expected();
         sample.check_change(expected)?;
-        let profiler = match change {
+        let (profiler, reference) = match change {
             Change::End(_) => {
-                let published = sample.publish_session(expected, None)?;
+                let published = sample.publish_session(expected, None, None)?;
                 self.current = None;
                 return Ok(published);
             }
-            Change::Profile { profiler, .. } => profiler,
+            Change::Profile { profiler, .. } => (profiler, None),
+            Change::Open {
+                name,
+                path,
+                workers,
+                ..
+            } => {
+                let profiler =
+                    Profiler::open_syldb(path, ProfileOptions::default(), workers.get())?;
+                (profiler, Some(name))
+            }
         };
         let mut next = Analysis::new(profiler, self.params)?;
+        // An upload or close may have started while the database was opening.
+        sample.check_change(expected)?;
         let input = sample.capture(None)?.ok_or(Error::SessionClosed)?;
         let snapshot = next.calculate(&input)?;
         let mut cadence = RefreshCadence::new(self.cadence.interval);
         cadence.after_attempt(Some(input.started_at))?;
 
-        let published = sample.publish_session(expected, Some(snapshot))?;
+        let published = sample.publish_session(expected, Some(snapshot), reference)?;
         self.current = Some(next);
         self.cadence = cadence;
         Ok(published)

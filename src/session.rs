@@ -10,13 +10,20 @@ use tokio::{sync::watch, time::Instant};
 use crate::{Error, Limits, Receiver};
 
 mod server;
-pub use server::{Control, Server, ServerSettings};
+pub use server::{Change, Control, Server, ServerSettings};
 
 /// Identifies one fixed-reference analysis, not the sample or its uploads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionId(u128);
 
 impl SessionId {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u128::from_str_radix(text, 16).ok().map(Self)
+    }
+
     fn fresh() -> Result<Self, Error> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(Error::SessionIdentity)?;

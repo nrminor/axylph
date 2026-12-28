@@ -1,16 +1,19 @@
-use std::{fmt::Display, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, fmt::Display, num::NonZeroUsize, path::PathBuf, sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::{get, post},
+    routing::{delete, get, post},
 };
-use serde::{Serialize, Serializer, ser::SerializeStruct};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use serde_json::{Map, Value};
 use sylph::{
     profile::{ProfileMode, ProfileOptions, ProfileRow, SequenceEstimate},
@@ -20,7 +23,8 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId,
-    SessionState, session::Control,
+    SessionState,
+    session::{Change, Control},
 };
 
 const NO_STORE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
@@ -59,6 +63,115 @@ async fn finish(
         ),
         Err(error) => rejection(error.status(), "invalid_finish_request", &error.body_text()),
     }
+}
+
+struct Sessions {
+    control: Arc<Control>,
+    references: BTreeMap<String, PathBuf>,
+    workers: NonZeroUsize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    reference: String,
+}
+
+// Axum also supplies path parameters captured by a parent router.
+#[derive(Deserialize)]
+struct SessionPath {
+    id: String,
+}
+
+/// Opt-in controls. These names are keys, never client-supplied paths.
+pub fn sessions(
+    control: Arc<Control>,
+    references: BTreeMap<String, PathBuf>,
+    workers: NonZeroUsize,
+) -> Router {
+    Router::new()
+        .route("/sessions", post(start))
+        .route("/sessions/{id}/handoff", post(handoff))
+        .route("/sessions/{id}", delete(end))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(Arc::new(Sessions {
+            control,
+            references,
+            workers,
+        }))
+}
+
+async fn start(
+    State(host): State<Arc<Sessions>>,
+    body: Result<Json<Selection>, JsonRejection>,
+) -> Response {
+    host.select(None, body).await
+}
+
+async fn handoff(
+    State(host): State<Arc<Sessions>>,
+    Path(path): Path<SessionPath>,
+    body: Result<Json<Selection>, JsonRejection>,
+) -> Response {
+    let Some(id) = SessionId::parse(&path.id) else {
+        return invalid_session();
+    };
+    host.select(Some(id), body).await
+}
+
+async fn end(State(host): State<Arc<Sessions>>, Path(path): Path<SessionPath>) -> Response {
+    let Some(id) = SessionId::parse(&path.id) else {
+        return invalid_session();
+    };
+    host.change(Change::End(id)).await
+}
+
+impl Sessions {
+    async fn select(
+        &self,
+        from: Option<SessionId>,
+        body: Result<Json<Selection>, JsonRejection>,
+    ) -> Response {
+        let selection = match body {
+            Ok(Json(selection)) => selection,
+            Err(e) => {
+                return rejection(
+                    e.status(),
+                    "invalid_request",
+                    "expected a JSON object with one reference name",
+                );
+            }
+        };
+        let Some(path) = self.references.get(&selection.reference) else {
+            return rejection(
+                StatusCode::NOT_FOUND,
+                "unknown_reference",
+                "unknown reference name",
+            );
+        };
+        self.change(Change::Open {
+            from,
+            name: selection.reference.into(),
+            path: path.clone(),
+            workers: self.workers,
+        })
+        .await
+    }
+
+    async fn change(&self, change: Change) -> Response {
+        match self.control.change(change).await {
+            Ok(obs) => Snapshot::new(&self.control.sample_name, &obs).into_response(),
+            Err(error) => failure_response(&error),
+        }
+    }
+}
+
+fn invalid_session() -> Response {
+    rejection(
+        StatusCode::BAD_REQUEST,
+        "invalid_session",
+        "invalid session identity",
+    )
 }
 
 fn rejection(status: StatusCode, code: &'static str, message: &str) -> Response {
