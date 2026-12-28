@@ -1,7 +1,7 @@
 //! Session construction and the lifetime of one sample across distinct analyses.
 use std::{
-    collections::BTreeMap, fmt::Write, io::Cursor, num::NonZeroUsize, path::Path, sync::Arc,
-    time::Duration,
+    collections::BTreeMap, fmt::Write, io::Cursor, mem::DropGuard, num::NonZeroUsize, path::Path,
+    sync::Arc, time::Duration,
 };
 
 use axylph::{
@@ -18,7 +18,7 @@ use sylph::{
     read_sketch::SketchParams,
     types::GenomeSketch,
 };
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 
 fn load(name: &str) -> Result<Profiler> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -209,6 +209,8 @@ async fn a_handoff_preserves_evidence_and_does_not_retarget_a_saved_profile() ->
     let router = server.router();
     let task = tokio::spawn(async move { axum::serve(listener, router).await });
     let run = timeout(Duration::from_secs(10), async {
+        // Dropping a JoinHandle alone detaches the listener on cancellation or panic.
+        let _stop_listener = DropGuard::new(&task, JoinHandle::abort);
         let client = Client::new(format!("http://{address}"), Limits::default());
         let id = client.ingestion_id().await?;
         let client = client.expect_ingestion(id);
@@ -264,11 +266,15 @@ async fn a_handoff_preserves_evidence_and_does_not_retarget_a_saved_profile() ->
         Ok::<_, color_eyre::Report>(())
     })
     .await;
-    task.abort();
-    let _ = task.await;
+    let stopped = timeout(Duration::from_secs(5), task).await;
     timeout(Duration::from_secs(5), server.shutdown()).await??;
     drop(server);
-    run?
+    run??;
+    ensure!(
+        stopped?.is_err_and(|error| error.is_cancelled()),
+        "listener was not cancelled"
+    );
+    Ok(())
 }
 
 #[tokio::test]

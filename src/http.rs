@@ -556,7 +556,7 @@ enum Estimate {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, sync::Arc, time::Duration};
+    use std::{error::Error, pin::pin, sync::Arc, time::Duration};
 
     use axum::{body::BodyDataStream, response::IntoResponse};
     use futures_util::{FutureExt, StreamExt};
@@ -643,7 +643,7 @@ mod tests {
         updates
             .send(progress(2, 1020))
             .expect("SSE receiver must remain subscribed");
-        let mut next = Box::pin(next_event(&mut body, &mut buffered));
+        let mut next = pin!(next_event(&mut body, &mut buffered));
         assert!(
             next.as_mut().now_or_never().is_none(),
             "progress 2 emitted at the previous event's timestamp; throttle routine status events"
@@ -693,7 +693,7 @@ mod tests {
         updates
             .send(progress(1, 510))
             .expect("SSE receiver must remain subscribed");
-        let mut next = Box::pin(next_event(&mut body, &mut buffered));
+        let mut next = pin!(next_event(&mut body, &mut buffered));
         assert!(
             next.as_mut().now_or_never().is_none(),
             "routine progress must remain pending before the cadence deadline"
