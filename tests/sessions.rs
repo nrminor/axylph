@@ -1,9 +1,19 @@
 //! Session construction and the lifetime of one sample across distinct analyses.
-use std::path::Path;
+use std::{fmt::Write, io::Cursor, path::Path, sync::Arc, time::Duration};
 
-use axylph::{Error, Session, SessionBuilder};
-use color_eyre::eyre::{Result, ensure};
-use sylph::profile::{ProfileOptions, Profiler};
+use axylph::{
+    Client, Error, Limits, ProfileSnapshot, Server, ServerSettings, Session, SessionBuilder,
+    SessionId, SessionState,
+};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
+use futures_util::{FutureExt, StreamExt};
+use serde::Deserialize;
+use sylph::{
+    profile::{ProfileError, ProfileOptions, Profiler},
+    read_sketch::SketchParams,
+    types::GenomeSketch,
+};
+use tokio::{net::TcpListener, time::timeout};
 
 fn load(name: &str) -> Result<Profiler> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -33,5 +43,250 @@ async fn builder_requires_both_named_inputs_before_starting() -> Result<()> {
     ensure!(snapshot.profile().sample_name == "test");
     session.shutdown().await?;
     drop(session);
+    Ok(())
+}
+
+fn server() -> Result<Server> {
+    Ok(Server::start(ServerSettings {
+        sample_name: "synthetic-sample".into(),
+        sketch_params: SketchParams {
+            c: 20,
+            ..SketchParams::default()
+        },
+        limits: Limits::default(),
+        refresh_interval: Duration::from_secs(60),
+        profiler: None,
+    })?)
+}
+
+#[tokio::test]
+async fn keeping_the_router_does_not_keep_the_owner_alive() -> Result<()> {
+    let server = server()?;
+    server.start_session(load("reference.syldb")?).await?;
+    let router = server.router();
+    let views = server.observe();
+    drop(server);
+    let stopped = views.any(|view| {
+        std::future::ready(view.state() == SessionState::Stopped && view.finish_outcome().is_none())
+    });
+    ensure!(timeout(Duration::from_secs(5), stopped).await?);
+    drop(router);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Fixture {
+    reads: Vec<String>,
+}
+
+fn input() -> Result<Cursor<Vec<u8>>> {
+    let fixture: Fixture = serde_json::from_str(include_str!("fixtures/profile/default.json"))?;
+    let mut fastq = String::new();
+    for (i, read) in fixture.reads.iter().take(23).enumerate() {
+        writeln!(fastq, "@read-{i}\n{read}\n+\n{}", "I".repeat(read.len()))?;
+    }
+    Ok(Cursor::new(fastq.into_bytes()))
+}
+
+// Pinned fixture plus the b.fa-only subset (b.syldb). The two expectations
+// are standalone Sylph 1.0.0 results for the same first 23 reads, not filters
+// on a combined result. Removing a.fa changes which markers b.fa can claim.
+fn check(
+    snapshot: &ProfileSnapshot,
+    name: &str,
+    containment: (usize, usize),
+    ani: &str,
+    coverage: &str,
+) -> Result<()> {
+    let [row] = snapshot.profile().rows.as_slice() else {
+        bail!("expected one independent hit for {name}")
+    };
+    ensure!(row.genome_name == name && row.containment == containment);
+    ensure!(format!("{:.2}", row.naive_ani * 100.0) == ani);
+    ensure!(format!("{:.3}", row.effective_coverage) == coverage);
+    ensure!(format!("{:.4}", row.taxonomic_abundance_percent) == "100.0000");
+    ensure!(snapshot.checkpoint().reads() == 23 && snapshot.checkpoint().bases() == 11_730);
+    Ok(())
+}
+
+async fn incompatible_handoffs(server: &Server, first: &Arc<ProfileSnapshot>) -> Result<()> {
+    for (c, k) in [(20, 21), (19, 31)] {
+        let genome = GenomeSketch {
+            c,
+            k,
+            gn_size: 1,
+            pseudotax_tracked_nonused_kmers: Some(Vec::new()),
+            ..GenomeSketch::default()
+        };
+        let candidate = Profiler::from_genomes(vec![genome], ProfileOptions::default(), 1)?;
+        ensure!(matches!(
+            server.handoff(first.session_id(), candidate).await,
+            Err(Error::Profile(ProfileError::IncompatibleSketch { .. }))
+        ));
+        ensure!(
+            server
+                .current()
+                .snapshot()
+                .is_some_and(|s| Arc::ptr_eq(s, first))
+        );
+    }
+    Ok(())
+}
+
+async fn verify_duplicates(server: &Server, client: &Client, id: SessionId) -> Result<SessionId> {
+    // The oracle's 510-base records are too long for duplicate suppression.
+    // Use a shorter fragment, repeated on opposite sides of a handoff.
+    let fixture: Fixture = serde_json::from_str(include_str!("fixtures/profile/default.json"))?;
+    let read = fixture
+        .reads
+        .first()
+        .and_then(|r| r.get(..240))
+        .ok_or_else(|| eyre!("no fragment"))?;
+    let duplicate = format!("@short\n{read}\n+\n{}\n", "I".repeat(read.len())).into_bytes();
+    let receiver = server.receiver();
+    let old = receiver.inspect(|s| s.kmer_counts.clone()).await?;
+    ensure!(
+        client
+            .send(Cursor::new(duplicate.clone()), |_| {})
+            .await?
+            .reads
+            == 1
+    );
+    let once = receiver.inspect(|s| s.kmer_counts.clone()).await?;
+    ensure!(
+        old != once,
+        "fragment must contribute markers to test duplicate history"
+    );
+    let next = server.handoff(id, load("reference.syldb")?).await?;
+    ensure!(
+        server
+            .current()
+            .snapshot()
+            .is_some_and(|s| s.session_id() == next && s.checkpoint().reads() == 24)
+    );
+    ensure!(client.send(Cursor::new(duplicate), |_| {}).await?.reads == 1);
+    ensure!(receiver.inspect(|s| s.kmer_counts.clone()).await? == once);
+    ensure!(server.current().processed().reads() == 25);
+    Ok(next)
+}
+
+#[tokio::test]
+async fn a_handoff_preserves_evidence_and_does_not_retarget_a_saved_profile() -> Result<()> {
+    let server = server()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let router = server.router();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await });
+    let run = timeout(Duration::from_secs(10), async {
+        let client = Client::new(format!("http://{address}"), Limits::default());
+        let id = client.ingestion_id().await?;
+        let client = client.expect_ingestion(id);
+        ensure!(matches!(server.finish().await, Err(e) if matches!(*e,Error::NoSession)));
+        ensure!(client.send(input()?, |_| {}).await?.reads == 23);
+        let a = server.start_session(load("reference.syldb")?).await?;
+        let first = server
+            .current()
+            .snapshot()
+            .cloned()
+            .ok_or_else(|| eyre!("missing A"))?;
+        ensure!(first.session_id() == a);
+        check(&first, "a.fa", (164, 167), "99.94", "1.037")?;
+        incompatible_handoffs(&server, &first).await?;
+        ensure!(matches!(
+            server.start_session(load("b.syldb")?).await,
+            Err(Error::SessionConflict)
+        ));
+        let b = server.handoff(a, load("b.syldb")?).await?;
+        ensure!(a != b);
+        let second = server
+            .current()
+            .snapshot()
+            .cloned()
+            .ok_or_else(|| eyre!("missing B"))?;
+        ensure!(second.session_id() == b);
+        check(&second, "b.fa", (45, 207), "95.20", "0.727")?;
+        ensure!(matches!(
+            server.end_session(a).await,
+            Err(Error::SessionConflict)
+        ));
+        let third = verify_duplicates(&server, &client, b).await?;
+        server.end_session(third).await?;
+        ensure!(server.current().snapshot().is_none() && server.current().session_id().is_none());
+        ensure!(client.ingestion_id().await? == id);
+        ensure!(
+            client
+                .send(Cursor::new(b"@next\nACT\n+\nIII\n"), |_| {})
+                .await?
+                .reads
+                == 1
+        );
+        let next = server.start_session(load("reference.syldb")?).await?;
+        ensure!(next != a && next != b);
+        let end = server.finish().await?;
+        ensure!(end.session_id() == next && end.checkpoint().reads() == 26);
+        ensure!(matches!(
+            server.handoff(next, load("b.syldb")?).await,
+            Err(Error::SessionClosed)
+        ));
+        ensure!(Arc::ptr_eq(&server.finish().await?, &end));
+        check(&first, "a.fa", (164, 167), "99.94", "1.037")?;
+        Ok::<_, color_eyre::Report>(())
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    timeout(Duration::from_secs(5), server.shutdown()).await??;
+    drop(server);
+    run?
+}
+
+#[tokio::test]
+async fn dropping_the_waiter_does_not_cancel_an_admitted_handoff() -> Result<()> {
+    let server = server()?;
+    let a = server.start_session(load("reference.syldb")?).await?;
+    // Poll once on this single-thread runtime, then drop the pending future.
+    let request = server.handoff(a, load("b.syldb")?);
+    ensure!(request.now_or_never().is_none());
+    ensure!(matches!(
+        server.end_session(a).now_or_never(),
+        Some(Err(Error::SessionBusy))
+    ));
+    let replacement = server.observe().any(|view| {
+        std::future::ready(
+            view.snapshot()
+                .is_some_and(|s| s.session_id() != a && view.session_id() == Some(s.session_id())),
+        )
+    });
+    ensure!(timeout(Duration::from_secs(5), replacement).await?);
+    server.shutdown().await?;
+    drop(server);
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_or_shutdown_can_win_before_an_admitted_handoff_runs() -> Result<()> {
+    // On a single-thread runtime the first poll enqueues the request; the
+    // worker cannot run until we yield. No sleeps or assumptions about speed.
+    for finish in [true, false] {
+        let server = server()?;
+        let a = server.start_session(load("reference.syldb")?).await?;
+        let mut pending = Box::pin(server.handoff(a, load("b.syldb")?));
+        ensure!(pending.as_mut().now_or_never().is_none());
+        ensure!(matches!(
+            server.end_session(a).now_or_never(),
+            Some(Err(Error::SessionBusy))
+        ));
+        if finish {
+            let result = server.finish().await?;
+            ensure!(result.session_id() == a && Arc::ptr_eq(&result, &server.finish().await?));
+        } else {
+            server.shutdown().await?;
+            ensure!(server.current().finish_outcome().is_none());
+            ensure!(matches!(server.finish().await,Err(e) if matches!(*e,Error::SessionClosed)));
+        }
+        ensure!(matches!(pending.await, Err(Error::SessionClosed)));
+        ensure!(server.current().session_id() == Some(a));
+        drop(server);
+    }
     Ok(())
 }

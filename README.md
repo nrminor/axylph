@@ -99,15 +99,16 @@ curl --no-buffer http://127.0.0.1:50051/events
 
 Leave this running while the Axylph client sends FASTQ files. It prints live Server-Sent Events: `snapshot` events contain the cumulative profile in `profile.rows`, and `status` events report processing progress. Each connection starts with the current snapshot; `profile` is `null` until the first successful calculation. Subsequent snapshots contain the complete updated profile, so you can follow how the results change as more reads arrive.
 
-The server exposes all three interfaces on the same address and port:
+The server exposes these interfaces on the same address and port:
 
 | Interface | Purpose |
 | --- | --- |
 | Arrow Flight `DoPut` | Receive read batches from `axylph send` or `axylph watch`. |
+| `GET /profile` | Read the current snapshot without triggering a calculation or closing the sample. |
 | `GET /events` | Stream status and cumulative profiles as Server-Sent Events. |
 | `POST /finish` | Return the final profile, used by `axylph finish`. |
 
-The observation and finish endpoints require profiling to be enabled.
+The observation and finish endpoints require profiling to be enabled. Compare `profile.checkpoint` with `status.processed` to see whether a profile covers all the reads processed so far.
 
 ## Save the result
 

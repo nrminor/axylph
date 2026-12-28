@@ -1,10 +1,10 @@
 //! Executable-owned listeners and shutdown lifecycle.
 
-use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, pin::pin, sync::Arc, time::Duration};
 
-use axylph::{IngestionStatus, Limits, Observation, Receiver, RefreshFailure, Session};
+use axylph::{Limits, Observation, Receiver, RefreshFailure, Server, ServerSettings};
 use color_eyre::eyre::{Result, WrapErr, eyre};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt, stream};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder,
@@ -16,99 +16,148 @@ use sylph::{
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
+use crate::display::{Display, ServerPhase, ServerStatus};
+
 enum Owner {
     Receiver(Receiver),
-    Session(Session),
+    Server(Server),
 }
 
-#[derive(Default)]
-struct Warnings {
+struct Monitor<'a> {
+    display: &'a mut Display,
     ingestion: Option<Arc<axylph::Error>>,
     refresh: Option<Arc<RefreshFailure>>,
 }
 
-impl Warnings {
+impl Monitor<'_> {
     fn report(
         &mut self,
-        display: &crate::display::Display,
-        status: &IngestionStatus,
-        observation: Option<&Observation>,
+        ingestion: Option<&Arc<axylph::Error>>,
+        refresh: Option<&Arc<RefreshFailure>>,
     ) {
-        if let Some(error) = &status.ingestion_error
-            && !self
+        if let Some(error) = ingestion
+            && self
                 .ingestion
                 .as_ref()
-                .is_some_and(|previous| Arc::ptr_eq(previous, error))
+                .is_none_or(|old| !Arc::ptr_eq(old, error))
         {
-            display.message(&format!("warning: ingestion failed: {error}"));
+            self.display
+                .message(&format!("warning: ingestion failed: {error}"));
             self.ingestion = Some(Arc::clone(error));
         }
-        if let Some(observation) = observation {
-            if let Some(error) = observation.refresh_error() {
-                if !self
-                    .refresh
-                    .as_ref()
-                    .is_some_and(|previous| Arc::ptr_eq(previous, error))
-                {
-                    display.message(&format!(
-                        "warning: profile refresh failed: {}",
-                        error.error()
-                    ));
-                    self.refresh = Some(Arc::clone(error));
-                }
-            } else {
-                self.refresh = None;
+
+        let Some(error) = refresh else {
+            self.refresh = None;
+            return;
+        };
+        if self
+            .refresh
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, error))
+        {
+            self.display.message(&format!(
+                "warning: profile refresh failed: {}",
+                error.error()
+            ));
+            self.refresh = Some(Arc::clone(error));
+        }
+    }
+
+    // A handoff can change the profile without advancing the checkpoint.
+    // Read both from the same observation.
+    fn show(&mut self, owner: &Owner, phase: ServerPhase) {
+        let (processed, error, observation) = match owner {
+            Owner::Receiver(receiver) => {
+                let status = receiver.ingestion_status();
+                (status.processed, status.ingestion_error, None)
             }
+            Owner::Server(server) => {
+                let view = server.current();
+                (
+                    view.processed(),
+                    view.ingestion_error().cloned(),
+                    Some(view),
+                )
+            }
+        };
+
+        let observation = observation.as_deref();
+        self.report(
+            error.as_ref(),
+            observation.and_then(Observation::refresh_error),
+        );
+        let final_update = phase == ServerPhase::Stopped;
+        if final_update || self.display.active() {
+            let status = ServerStatus {
+                reads: processed.reads(),
+                bases: processed.bases(),
+                observation,
+                ingestion_failed: error.is_some(),
+                phase,
+            };
+            self.display.update(status.lines(), final_update);
         }
     }
 }
 
 impl Owner {
     async fn new(settings: &Settings) -> Result<Self> {
-        if let Some(profiling) = &settings.profiling {
-            let path = profiling.reference.clone();
-            let workers = profiling.workers.get();
-            let profiler = tokio::task::spawn_blocking(move || {
-                Profiler::open_syldb(&path, ProfileOptions::default(), workers)
-            })
-            .await
-            .wrap_err("reference loader task failed")?
-            .wrap_err_with(|| {
-                format!("could not load reference {}", profiling.reference.display())
-            })?;
-            let session = Session::builder()
-                .sample_name(&settings.sample)
-                .profiler(profiler)
-                .limits(settings.limits)
-                .sketch_params(settings.params)
-                .refresh_interval(profiling.interval)
-                .start()?;
-            Ok(Self::Session(session))
-        } else {
+        let Some(profiling) = &settings.profiling else {
             let sketcher = ReadSketcher::new(
                 settings.params,
                 "axylph".to_owned(),
                 Some(settings.sample.clone()),
             )?;
-            let receiver = Receiver::new(settings.limits, sketcher);
-            Ok(Self::Receiver(receiver))
+            return Ok(Self::Receiver(Receiver::new(settings.limits, sketcher)));
+        };
+        Ok(Self::Server(Server::start(ServerSettings {
+            sample_name: settings.sample.clone(),
+            limits: settings.limits,
+            sketch_params: settings.params,
+            refresh_interval: profiling.interval,
+            profiler: Some(profiling.load().await?),
+        })?))
+    }
+
+    fn observations(&self) -> impl Stream<Item = Arc<Observation>> + use<> {
+        match self {
+            Self::Receiver(_) => stream::pending().left_stream(),
+            Self::Server(server) => server.observe().right_stream(),
         }
     }
 
     fn router(&self) -> axum::Router {
         match self {
             Self::Receiver(receiver) => receiver.clone().router(),
-            Self::Session(session) => session.router(),
+            Self::Server(server) => server.router(),
         }
     }
 
-    async fn drain(&self) -> Result<()> {
+    async fn drain(self, monitor: &mut Monitor<'_>) -> Result<()> {
+        let mut observations = pin!(self.observations().fuse());
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut shutdown = pin!(self.shutdown());
+
+        let result = loop {
+            tokio::select! {
+                result = &mut shutdown => break result,
+                Some(view) = observations.next() => {
+                    monitor.report(view.ingestion_error(), view.refresh_error());
+                }
+                _ = tick.tick() => monitor.show(&self, ServerPhase::Draining),
+            }
+        };
+        monitor.show(&self, ServerPhase::Stopped);
+        result
+    }
+
+    async fn shutdown(&self) -> Result<()> {
         match self {
             Self::Receiver(receiver) => {
                 receiver.close_and_drain().await;
                 Ok(())
             }
-            Self::Session(session) => session
+            Self::Server(server) => server
                 .shutdown()
                 .await
                 .map_err(|error| eyre!("session shutdown failed: {error}")),
@@ -222,6 +271,18 @@ pub struct Profiling {
 }
 
 impl Profiling {
+    async fn load(&self) -> Result<Profiler> {
+        let reference = &self.reference;
+        let path = reference.clone();
+        let workers = self.workers.get();
+        tokio::task::spawn_blocking(move || {
+            Profiler::open_syldb(path, ProfileOptions::default(), workers)
+        })
+        .await
+        .wrap_err("reference loader task failed")?
+        .wrap_err_with(|| format!("could not load reference {}", reference.display()))
+    }
+
     /// Creates profiling settings with positive worker count and refresh interval.
     ///
     /// # Errors
@@ -246,84 +307,21 @@ impl Profiling {
 ///
 /// # Errors
 /// Returns an error if initialization, serving, or shutdown fails.
-pub async fn run(settings: Settings, display: &mut crate::display::Display) -> Result<()> {
+pub async fn run(settings: Settings, display: &mut Display) -> Result<()> {
     let mut signals = Signals::new().wrap_err("install shutdown signals")?;
-    let owner = Owner::new(&settings).await?;
     let mut drivers = JoinSet::new();
-    let mut warnings = Warnings::default();
-    let result = serve(
-        &settings,
-        &owner,
-        &mut signals,
-        &mut drivers,
-        display,
-        &mut warnings,
-    )
-    .await;
-    let receiver = match &owner {
-        Owner::Receiver(receiver) => receiver.clone(),
-        Owner::Session(session) => session.receiver(),
+    let (result, drain) = {
+        let owner = Owner::new(&settings).await?;
+        let mut monitor = Monitor {
+            display,
+            ingestion: None,
+            refresh: None,
+        };
+        let result = serve(&settings, &owner, &mut signals, &mut drivers, &mut monitor).await;
+        (result, owner.drain(&mut monitor).await)
     };
-    let mut observations = match &owner {
-        Owner::Session(session) => Some(Box::pin(session.observe())),
-        Owner::Receiver(_) => None,
-    };
-    let mut observation = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let drain = owner.drain();
-    tokio::pin!(drain);
-    let drain = loop {
-        tokio::select! {
-            result = &mut drain => {
-                break result;
-            },
-            update = async {
-                match &mut observations {
-                    Some(stream) => stream.next().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(update) = update {
-                    warnings.report(display, &receiver.ingestion_status(), Some(&update));
-                    observation = Some(update);
-                } else {
-                    observations = None;
-                }
-            },
-            _ = tick.tick() => {
-                let status = receiver.ingestion_status();
-                warnings.report(display, &status, observation.as_deref());
-                if display.active() {
-                    let lines = crate::display::server_lines(
-                        status.processed.reads(),
-                        status.processed.bases(),
-                        observation.as_deref(),
-                        settings.profiling.is_some(),
-                        status.ingestion_error.is_some(),
-                        false,
-                    );
-                    display.update(lines, false);
-                }
-            },
-        }
-    };
-    let status = receiver.ingestion_status();
-    let observation = match &owner {
-        Owner::Session(session) => Box::pin(session.observe()).next().await,
-        Owner::Receiver(_) => None,
-    };
-    warnings.report(display, &status, observation.as_deref());
-    let lines = crate::display::server_lines(
-        status.processed.reads(),
-        status.processed.bases(),
-        observation.as_deref(),
-        settings.profiling.is_some(),
-        status.ingestion_error.is_some(),
-        false,
-    );
-    display.update(lines, true);
-    drivers.abort_all();
-    while drivers.join_next().await.is_some() {}
+    drivers.shutdown().await;
+
     match (result, drain) {
         (Err(error), Err(drain)) => Err(error.wrap_err(format!("drain also failed: {drain:#}"))),
         (Err(error), Ok(())) => Err(error),
@@ -336,8 +334,7 @@ async fn serve(
     owner: &Owner,
     signals: &mut Signals,
     drivers: &mut JoinSet<Result<(), String>>,
-    display: &mut crate::display::Display,
-    warnings: &mut Warnings,
+    monitor: &mut Monitor<'_>,
 ) -> Result<()> {
     let listener = tokio::select! {
         biased;
@@ -357,17 +354,9 @@ async fn serve(
         },
         () = std::future::ready(()) => {},
     };
-    startup(settings, display, &listener)?;
+    startup(settings, monitor.display, &listener)?;
     let router = owner.router();
-    let receiver = match owner {
-        Owner::Receiver(receiver) => receiver.clone(),
-        Owner::Session(session) => session.receiver(),
-    };
-    let mut observations = match owner {
-        Owner::Session(session) => Some(Box::pin(session.observe())),
-        Owner::Receiver(_) => None,
-    };
-    let mut observation = None;
+    let mut observations = pin!(owner.observations().fuse());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
@@ -378,62 +367,30 @@ async fn serve(
             Some(result) = drivers.join_next(), if !drivers.is_empty() => {
                 match result {
                     Ok(Ok(())) => {},
-                    Ok(Err(error)) => display.message(&format!("connection error: {error}")),
-                    Err(error) => display.message(&format!("connection task failed: {error}")),
+                    Ok(Err(error)) => monitor.display.message(&format!("connection error: {error}")),
+                    Err(error) => monitor.display.message(&format!("connection task failed: {error}")),
                 }
             },
-            update = async {
-                match &mut observations {
-                    Some(stream) => stream.next().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(update) = update {
-                    warnings.report(display, &receiver.ingestion_status(), Some(&update));
-                    observation = Some(update);
-                } else {
-                    observations = None;
-                }
-            },
-            _ = tick.tick() => {
-                let status = receiver.ingestion_status();
-                warnings.report(display, &status, observation.as_deref());
-                if display.active() {
-                    let lines = crate::display::server_lines(
-                        status.processed.reads(),
-                        status.processed.bases(),
-                        observation.as_deref(),
-                        settings.profiling.is_some(),
-                        status.ingestion_error.is_some(),
-                        true,
-                    );
-                    display.update(lines, false);
-                }
-            },
+            Some(view) = observations.next() => {
+                monitor.report(view.ingestion_error(), view.refresh_error());
+            }
+            _ = tick.tick() => monitor.show(owner, ServerPhase::Listening),
             accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let service = TowerToHyperService::new(router.clone());
-                        drivers.spawn(async move {
-                            let builder = Builder::new(TokioExecutor::new());
-                            builder
-                                .serve_connection(TokioIo::new(stream), service)
-                                .await
-                                .map_err(|error| error.to_string())
-                        });
-                    },
-                    Err(error) => break Err(error).wrap_err("accept failed"),
-                }
+                let (stream, _) = accepted.wrap_err("accept failed")?;
+                let service = TowerToHyperService::new(router.clone());
+                drivers.spawn(async move {
+                    let builder = Builder::new(TokioExecutor::new());
+                    builder
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .map_err(|error| error.to_string())
+                });
             },
         }
     }
 }
 
-fn startup(
-    settings: &Settings,
-    display: &crate::display::Display,
-    listener: &TcpListener,
-) -> Result<()> {
+fn startup(settings: &Settings, display: &Display, listener: &TcpListener) -> Result<()> {
     #[cfg(feature = "hud")]
     if display.active() {
         let address = listener.local_addr()?.to_string();
@@ -473,11 +430,7 @@ fn startup(
     Ok(())
 }
 
-fn plain_startup(
-    settings: &Settings,
-    display: &crate::display::Display,
-    listener: &TcpListener,
-) -> Result<()> {
+fn plain_startup(settings: &Settings, display: &Display, listener: &TcpListener) -> Result<()> {
     let extra = settings.profiling.as_ref().map_or_else(
         || "no profiling or durable storage".to_owned(),
         |profiling| {

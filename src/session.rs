@@ -1,19 +1,34 @@
 use std::{sync::Arc, time::Duration};
 
-use futures_util::{
-    FutureExt, Stream,
-    future::{BoxFuture, Shared},
-};
+use futures_util::Stream;
 use sylph::{
     profile::{Profile, ProfileError, Profiler},
-    read_sketch::{Deduplication, ReadSketcher, SketchParams},
+    read_sketch::{Deduplication, SketchParams},
 };
-use tokio::{runtime::Handle, sync::watch, time::Instant};
+use tokio::{sync::watch, time::Instant};
 
-use crate::{
-    Error, Limits, Receiver,
-    receiver::{CloseReason, Ingestion},
-};
+use crate::{Error, Limits, Receiver};
+
+mod server;
+pub use server::{Control, Server, ServerSettings};
+
+/// Identifies one fixed-reference analysis, not the sample or its uploads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionId(u128);
+
+impl SessionId {
+    fn fresh() -> Result<Self, Error> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(Error::SessionIdentity)?;
+        Ok(Self(u128::from_be_bytes(bytes)))
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
 
 /// Server-authoritative totals for a completely processed read prefix.
 /// Counts include duplicates and reads contributing no markers.
@@ -42,11 +57,18 @@ impl ProcessedCheckpoint {
 /// A successful cumulative calculation and the evidence it covers.
 #[derive(Debug)]
 pub struct ProfileSnapshot {
+    session_id: SessionId,
     checkpoint: ProcessedCheckpoint,
     profile: Profile,
 }
 
 impl ProfileSnapshot {
+    /// The session whose fixed profiler produced these rows.
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
     /// Processed evidence captured with the calculation's scientific input.
     #[must_use]
     pub const fn checkpoint(&self) -> ProcessedCheckpoint {
@@ -85,7 +107,7 @@ impl RefreshFailure {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SessionState {
-    /// Periodic profiling is active; an ingestion error may independently block reads.
+    /// Read admission is open; an ingestion error may independently block reads.
     #[default]
     Open,
     /// Admission is closed; already admitted work is draining.
@@ -98,6 +120,8 @@ pub enum SessionState {
 /// Current progress can be ahead of the latest successful profile's checkpoint.
 #[derive(Clone, Debug, Default)]
 pub struct Observation {
+    session_id: Option<SessionId>,
+    reference: Option<Arc<str>>,
     /// Latest fully processed prefix.
     pub(crate) processed: ProcessedCheckpoint,
     /// Most recent successful calculation, possibly behind `processed`.
@@ -112,6 +136,18 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// Active (or finally retained) session. None means accumulation only.
+    #[must_use]
+    pub const fn session_id(&self) -> Option<SessionId> {
+        self.session_id
+    }
+
+    /// Operator-configured name, if this session was started from a named database.
+    #[must_use]
+    pub fn reference(&self) -> Option<&str> {
+        self.reference.as_deref()
+    }
+
     /// Current server-authoritative processed totals, not receipt totals.
     #[must_use]
     pub const fn processed(&self) -> ProcessedCheckpoint {
@@ -180,32 +216,8 @@ impl Observation {
 /// }
 /// ```
 pub struct Session {
-    receiver: Receiver,
-    sample_name: Arc<str>,
-    worker: Shared<BoxFuture<'static, Result<(), Arc<Error>>>>,
-}
-
-/// Shared completion capability that does not retain the session owner.
-#[derive(Clone)]
-pub struct FinishHandle {
-    ingestion: Arc<Ingestion>,
-    worker: Shared<BoxFuture<'static, Result<(), Arc<Error>>>>,
-}
-
-impl FinishHandle {
-    /// Request terminal profiling and await its retained outcome.
-    pub async fn finish(&self) -> Result<Arc<ProfileSnapshot>, Arc<Error>> {
-        if self.ingestion.close(CloseReason::Finish) != CloseReason::Finish {
-            return Err(Arc::new(Error::SessionClosed));
-        }
-        self.worker.clone().await?;
-        self.ingestion
-            .observations
-            .borrow()
-            .finish_outcome
-            .clone()
-            .ok_or_else(|| Arc::new(Error::SessionClosed))?
-    }
+    // The standalone owner never exposes the server's handoff capability.
+    server: Server,
 }
 
 impl Session {
@@ -228,80 +240,23 @@ impl Session {
         profiler: Profiler,
         refresh_interval: Duration,
     ) -> Result<Self, Error> {
-        if refresh_interval.is_zero() || Instant::now().checked_add(refresh_interval).is_none() {
-            return Err(Error::InvalidRefreshInterval);
-        }
-        let sample_name = sample_name.into();
-        let sketcher = ReadSketcher::new(
-            sketch_params,
-            "axylph".to_owned(),
-            Some(sample_name.clone()),
-        )?;
-        profiler.validate_sample_parameters(sketch_params.c, sketch_params.k)?;
-        let runtime = Handle::try_current().map_err(|_| Error::MissingRuntime)?;
-        let receiver = Receiver::new(limits, sketcher);
-        let ingestion = Arc::clone(&receiver.ingestion);
-        let task = runtime.spawn(async move {
-            let profiler = Arc::new(profiler);
-            let mut result = refresh(&ingestion, &profiler, refresh_interval)
-                .await
-                .map_err(Arc::new);
-            if result.is_err() {
-                ingestion.close(CloseReason::Shutdown);
-            }
-            ingestion.drain().await;
-            let finishing = *ingestion.closed.borrow() == Some(CloseReason::Finish);
-            if finishing {
-                let outcome = match &result {
-                    Ok(()) => terminal_profile(Arc::clone(&ingestion), profiler)
-                        .await
-                        .map_err(Arc::new),
-                    Err(error) => Err(Arc::clone(error)),
-                };
-                if let Err(error) = &outcome
-                    && !matches!(error.as_ref(), Error::Profile(_))
-                {
-                    result = Err(Arc::clone(error));
-                }
-                ingestion.observations.send_modify(|observation| {
-                    let observation = Arc::make_mut(observation);
-                    if let Ok(snapshot) = &outcome {
-                        observation.snapshot = Some(Arc::clone(snapshot));
-                        observation.refresh_error = None;
-                    }
-                    observation.finish_outcome = Some(outcome);
-                });
-            }
-            if let Err(error) = &result {
-                ingestion.observations.send_modify(|observation| {
-                    Arc::make_mut(observation).ingestion_error = Some(Arc::clone(error));
-                });
-            }
-            ingestion.observations.send_modify(|observation| {
-                Arc::make_mut(observation).state = SessionState::Stopped;
-            });
-            result
-        });
-        let worker = async move {
-            task.await
-                .map_err(|error| Arc::new(Error::SessionTask(error)))?
-        }
-        .boxed()
-        .shared();
-        Ok(Self {
-            receiver,
+        let server = Server::start(ServerSettings {
+            limits,
             sample_name: sample_name.into(),
-            worker,
-        })
+            sketch_params,
+            refresh_interval,
+            profiler: Some(profiler),
+        })?;
+        Ok(Self { server })
     }
 
     /// Obtain a Flight adapter sharing this session's accumulator and admission gate.
     #[must_use]
     pub fn receiver(&self) -> Receiver {
-        self.receiver.clone()
+        self.server.receiver()
     }
 
-    /// Serve Flight, read-only observations at `GET /events`, and `POST /finish`.
+    /// Serve Flight, `GET /profile`, live observations at `GET /events`, and `POST /finish`.
     /// Finish requires an empty JSON object and waits for the retained outcome.
     /// Each subscription starts with a complete snapshot, then receives coalesced
     /// snapshot or status replacements. Reconnection resynchronizes without replay.
@@ -309,19 +264,14 @@ impl Session {
     /// still requests shutdown. A client disconnect does not stop the session.
     /// Authentication, TLS, and cross-origin access belong to the host application.
     pub fn router(&self) -> axum::Router {
-        crate::http::router(
-            self.receiver().router(),
-            Arc::clone(&self.sample_name),
-            self.receiver.ingestion.observations.subscribe(),
-            self.finish_handle(),
-        )
+        self.server.router()
     }
 
     /// Subscribe to current state and then coalesced changes until the worker stops.
     /// The owned stream does not keep the session owner alive. Slow observers may skip
     /// intermediate states; retaining old observations retains their shared profiles.
     pub fn observe(&self) -> impl Stream<Item = Arc<Observation>> + Send + use<> {
-        observations(self.receiver.ingestion.observations.subscribe())
+        self.server.observe()
     }
 
     /// Close admission and return a successful profile covering the terminal checkpoint.
@@ -333,14 +283,7 @@ impl Session {
     /// Rejects finish after shutdown won admission closure. A failed calculation leaves
     /// admission closed, preserves any older profile as non-final, and records the failure.
     pub async fn finish(&self) -> Result<Arc<ProfileSnapshot>, Arc<Error>> {
-        self.finish_handle().finish().await
-    }
-
-    fn finish_handle(&self) -> FinishHandle {
-        FinishHandle {
-            ingestion: Arc::clone(&self.receiver.ingestion),
-            worker: self.worker.clone(),
-        }
+        self.server.finish().await
     }
 
     /// Close admission, stop periodic scheduling, and await admitted work.
@@ -352,14 +295,7 @@ impl Session {
     /// # Errors
     /// Returns a shared task/state failure if the worker could not complete normally.
     pub async fn shutdown(&self) -> Result<(), Arc<Error>> {
-        self.receiver.ingestion.close(CloseReason::Shutdown);
-        self.worker.clone().await
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.receiver.ingestion.close(CloseReason::Shutdown);
+        self.server.shutdown().await
     }
 }
 
@@ -484,85 +420,6 @@ impl RefreshCadence {
             .ok_or(Error::InvalidRefreshInterval)?;
         Ok(())
     }
-}
-
-async fn refresh(
-    ingestion: &Arc<Ingestion>,
-    profiler: &Arc<Profiler>,
-    interval: Duration,
-) -> Result<(), Error> {
-    let mut closed = ingestion.closed.subscribe();
-    let mut cadence = RefreshCadence::new(interval);
-    let mut attempted = ProcessedCheckpoint::default();
-    loop {
-        if closed.borrow().is_some() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = closed.changed() => break,
-            () = cadence.wait() => {}
-        }
-        let input = Arc::clone(ingestion);
-        let profiler = Arc::clone(profiler);
-        let calculated = tokio::task::spawn_blocking(move || {
-            let Some(capture) = input.capture(attempted)? else {
-                return Ok(None);
-            };
-            let checkpoint = capture.checkpoint;
-            let started_at = capture.started_at;
-            let result = profiler.profile(&capture.sketch);
-            Ok::<_, Error>(Some((checkpoint, started_at, result)))
-        })
-        .await
-        .map_err(Error::SessionTask)??;
-        let Some((checkpoint, started_at, result)) = calculated else {
-            cadence.after_attempt(None)?;
-            continue;
-        };
-        cadence.after_attempt(Some(started_at))?;
-        attempted = checkpoint;
-        ingestion.observations.send_modify(|observation| {
-            let observation = Arc::make_mut(observation);
-            match result {
-                Ok(profile) => {
-                    observation.snapshot = Some(Arc::new(ProfileSnapshot {
-                        checkpoint,
-                        profile,
-                    }));
-                    observation.refresh_error = None;
-                }
-                Err(error) => {
-                    observation.refresh_error =
-                        Some(Arc::new(RefreshFailure { checkpoint, error }));
-                }
-            }
-        });
-    }
-    Ok(())
-}
-
-async fn terminal_profile(
-    ingestion: Arc<Ingestion>,
-    profiler: Arc<Profiler>,
-) -> Result<Arc<ProfileSnapshot>, Error> {
-    tokio::task::spawn_blocking(move || {
-        // Admission is closed and admitted ingestion has drained. Check the
-        // scientific state even when a published result appears reusable.
-        let checkpoint = ingestion.checkpoint()?;
-        let snapshot = ingestion.observations.borrow().snapshot.clone();
-        if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.checkpoint == checkpoint) {
-            return Ok(snapshot);
-        }
-        let (sketch, checkpoint) = ingestion.capture_terminal()?;
-        let profile = profiler.profile(&sketch)?;
-        Ok(Arc::new(ProfileSnapshot {
-            checkpoint,
-            profile,
-        }))
-    })
-    .await
-    .map_err(Error::SessionTask)?
 }
 
 #[cfg(test)]

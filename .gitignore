@@ -37,6 +37,8 @@
 !/src/receiver.rs
 !/src/server.rs
 !/src/session.rs
+!/src/session/
+!/src/session/server.rs
 !/src/watch.rs
 !/src/watch/
 !/src/watch/control.rs
@@ -65,3 +67,4 @@
 !/tests/fixtures/profile/
 !/tests/fixtures/profile/default.json
 !/tests/fixtures/profile/reference.syldb
+!/tests/fixtures/profile/b.syldb

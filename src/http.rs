@@ -5,7 +5,7 @@ use axum::{
     extract::{State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{
-        IntoResponse, Sse,
+        IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
     routing::{get, post},
@@ -19,119 +19,92 @@ use sylph::{
 use tokio::{sync::watch, time::Instant};
 
 use crate::{
-    Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionState,
-    session::FinishHandle,
+    Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId,
+    SessionState, session::Control,
 };
 
-#[derive(Clone)]
-struct Source {
-    sample_name: Arc<str>,
-    updates: watch::Receiver<Arc<Observation>>,
-}
-
-#[derive(Clone)]
-struct FinishEndpoint {
-    observations: Source,
-    operation: FinishHandle,
-}
+const NO_STORE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
 
 #[derive(Serialize)]
-struct FinishError {
+struct ErrorBody {
     error: Failure,
 }
 
+/// Observation and finish are available without remote session management.
+pub fn router(control: Arc<Control>) -> Router {
+    Router::new()
+        .route("/events", get(subscribe))
+        .route("/profile", get(profile))
+        .route("/finish", post(finish))
+        .with_state(control)
+}
+
+async fn profile(State(control): State<Arc<Control>>) -> Response {
+    Snapshot::new(&control.sample_name, &control.current()).into_response()
+}
+
 async fn finish(
-    State(endpoint): State<FinishEndpoint>,
+    State(control): State<Arc<Control>>,
     request: Result<Json<Map<String, Value>>, JsonRejection>,
-) -> impl IntoResponse {
-    let response = match request {
-        Ok(Json(request)) if request.is_empty() => match endpoint.operation.finish().await {
-            Ok(_) => {
-                let observation = Arc::clone(&endpoint.observations.updates.borrow());
-                let status = Status::new(&endpoint.observations.sample_name, &observation);
-                let profile = observation.snapshot().map(|profile| ProfileData(profile));
-                let snapshot = Snapshot { status, profile };
-                Json(snapshot).into_response()
-            }
-            Err(error) => {
-                let status = match error.as_ref() {
-                    Error::SessionClosed => StatusCode::CONFLICT,
-                    Error::Profile(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                let failure = Failure::from(error.as_ref());
-                let body = FinishError { error: failure };
-                (status, Json(body)).into_response()
-            }
+) -> Response {
+    match request {
+        Ok(Json(request)) if request.is_empty() => match control.finish().await {
+            Ok(_) => Snapshot::new(&control.sample_name, &control.current()).into_response(),
+            Err(error) => failure_response(&error),
         },
-        Ok(_) => {
-            let failure = Failure {
-                code: "invalid_finish_request",
-                message: "expected an empty JSON object".to_owned(),
-            };
-            let body = FinishError { error: failure };
-            (StatusCode::BAD_REQUEST, Json(body)).into_response()
-        }
-        Err(error) => {
-            let status = error.status();
-            let failure = Failure {
-                code: "invalid_finish_request",
-                message: error.body_text(),
-            };
-            let body = FinishError { error: failure };
-            (status, Json(body)).into_response()
-        }
-    };
-    ([(header::CACHE_CONTROL, "no-store")], response)
+        Ok(_) => rejection(
+            StatusCode::BAD_REQUEST,
+            "invalid_finish_request",
+            "expected an empty JSON object",
+        ),
+        Err(error) => rejection(error.status(), "invalid_finish_request", &error.body_text()),
+    }
 }
 
-/// Combine Flight ingestion with observation and finalization endpoints.
-pub fn router(
-    flight: Router,
+fn rejection(status: StatusCode, code: &'static str, message: &str) -> Response {
+    Failure {
+        code,
+        message: message.to_owned(),
+    }
+    .response(status)
+}
+
+fn failure_response(error: &Error) -> Response {
+    let status = match error {
+        Error::SessionClosed | Error::NoSession | Error::SessionConflict | Error::SessionBusy => {
+            StatusCode::CONFLICT
+        }
+        Error::Profile(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    Failure::from(error).response(status)
+}
+
+async fn subscribe(State(control): State<Arc<Control>>) -> impl IntoResponse {
+    events(Arc::clone(&control.sample_name), control.subscribe())
+}
+
+fn events(
     sample_name: Arc<str>,
-    updates: watch::Receiver<Arc<Observation>>,
-    operation: FinishHandle,
-) -> Router {
-    let source = Source {
-        sample_name,
-        updates,
-    };
-    flight
-        .merge(
-            Router::new()
-                .route("/events", get(events))
-                .with_state(source.clone()),
-        )
-        .merge(
-            Router::new()
-                .route("/finish", post(finish))
-                .with_state(FinishEndpoint {
-                    observations: source,
-                    operation,
-                }),
-        )
-}
-
-async fn events(State(mut source): State<Source>) -> impl IntoResponse {
+    mut updates: watch::Receiver<Arc<Observation>>,
+) -> impl IntoResponse {
     let stream = async_stream::stream! {
         let mut delivered: Option<DeliveredObservation> = None;
         loop {
-            let observation = Arc::clone(&source.updates.borrow_and_update());
+            let observation = Arc::clone(&updates.borrow_and_update());
             let checkpoint = observation.snapshot().map(|snapshot| snapshot.checkpoint());
-            let new_profile = delivered.as_ref().is_none_or(|last| last.profile != checkpoint);
+            let new_profile = delivered.as_ref().is_none_or(|last| {
+                last.session_id != observation.session_id() || last.profile != checkpoint
+            });
             let urgent = new_profile
                 || delivered.as_ref().is_some_and(|last| last.metadata_changed(&observation));
             let progress = delivered.as_ref().is_none_or(|last| last.processed != observation.processed());
             let remaining = delivered.as_ref().map_or(Duration::ZERO, DeliveredObservation::remaining);
             if urgent || (progress && remaining.is_zero()) {
-                let status = Status::new(&source.sample_name, &observation);
                 let event = if new_profile {
-                    Event::default().event("snapshot").json_data(Snapshot {
-                        status,
-                        profile: observation.snapshot().map(|profile| ProfileData(profile)),
-                    })
+                    Event::default().event("snapshot").json_data(Snapshot::new(&sample_name, &observation))
                 } else {
-                    Event::default().event("status").json_data(status)
+                    Event::default().event("status").json_data(Status::new(&sample_name, &observation))
                 };
                 let stopped = observation.state() == SessionState::Stopped;
                 delivered = Some(DeliveredObservation::new(&observation));
@@ -144,19 +117,17 @@ async fn events(State(mut source): State<Source>) -> impl IntoResponse {
             // The watch slot is the only pending state. Re-read it at the deadline
             // or after a change, so urgent updates can bypass routine progress.
             tokio::select! {
-                changed = source.updates.changed() => if changed.is_err() { break; },
+                changed = updates.changed() => if changed.is_err() { break; },
                 () = tokio::time::sleep(remaining), if progress => {}
             }
         }
     };
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Sse::new(stream).keep_alive(KeepAlive::default()),
-    )
+    (NO_STORE, Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 // Retain metadata, not old scientific rows, across backpressure and progress waits.
 struct DeliveredObservation {
+    session_id: Option<SessionId>,
     processed: ProcessedCheckpoint,
     profile: Option<ProcessedCheckpoint>,
     state: SessionState,
@@ -169,6 +140,7 @@ struct DeliveredObservation {
 impl DeliveredObservation {
     fn new(observation: &Observation) -> Self {
         Self {
+            session_id: observation.session_id(),
             processed: observation.processed(),
             profile: observation.snapshot().map(|snapshot| snapshot.checkpoint()),
             state: observation.state(),
@@ -211,9 +183,35 @@ fn same_failure<T>(previous: Option<&Arc<T>>, current: Option<&Arc<T>>) -> bool 
 
 // Borrow rows and strings until serialization finishes; only the SSE payload is owned.
 #[derive(Serialize)]
+struct SessionData<'a> {
+    id: String,
+    reference: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 struct Snapshot<'a> {
+    session: Option<SessionData<'a>>,
     status: Status<'a>,
     profile: Option<ProfileData<'a>>,
+}
+
+impl IntoResponse for Snapshot<'_> {
+    fn into_response(self) -> Response {
+        (NO_STORE, Json(self)).into_response()
+    }
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(sample_name: &'a str, obs: &'a Observation) -> Self {
+        Self {
+            session: obs.session_id().map(|id| SessionData {
+                id: id.to_string(),
+                reference: obs.reference(),
+            }),
+            status: Status::new(sample_name, obs),
+            profile: obs.snapshot().map(|s| ProfileData(s)),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -268,6 +266,12 @@ struct Failure {
     message: String,
 }
 
+impl Failure {
+    fn response(self, status: StatusCode) -> Response {
+        (status, NO_STORE, Json(ErrorBody { error: self })).into_response()
+    }
+}
+
 impl From<&Error> for Failure {
     fn from(error: &Error) -> Self {
         Self {
@@ -279,6 +283,9 @@ impl From<&Error> for Failure {
                 Error::ReceiverTask(_) => "receiver_task",
                 Error::SessionTask(_) => "session_task",
                 Error::SessionClosed => "session_closed",
+                Error::SessionBusy => "session_busy",
+                Error::SessionConflict => "session_conflict",
+                Error::NoSession => "no_session",
                 _ => "session",
             },
             message: error.to_string(),
@@ -327,7 +334,8 @@ struct ProfileData<'a>(&'a ProfileSnapshot);
 impl Serialize for ProfileData<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let profile = self.0.profile();
-        let mut data = serializer.serialize_struct("Profile", 4)?;
+        let mut data = serializer.serialize_struct("Profile", 5)?;
+        data.serialize_field("session_id", &self.0.session_id().to_string())?;
         data.serialize_field("checkpoint", &Checkpoint::from(self.0.checkpoint()))?;
         data.serialize_field("sample_name", &profile.sample_name)?;
         data.serialize_field("options", &Options::from(profile.options))?;
@@ -437,12 +445,12 @@ enum Estimate {
 mod tests {
     use std::{error::Error, sync::Arc, time::Duration};
 
-    use axum::{body::BodyDataStream, extract::State, response::IntoResponse};
+    use axum::{body::BodyDataStream, response::IntoResponse};
     use futures_util::{FutureExt, StreamExt};
     use serde_json::{Value, json};
     use tokio::{sync::watch, time};
 
-    use super::{Source, events};
+    use super::events;
     use crate::{Observation, ProcessedCheckpoint, SessionState};
 
     fn progress(reads: u64, bases: u64) -> Arc<Observation> {
@@ -486,12 +494,7 @@ mod tests {
     async fn progress_events_are_coalesced_until_the_next_250ms_deadline() {
         // A controlled source isolates stream cadence from profiling and networking.
         let (updates, receiver) = watch::channel(progress(0, 0));
-        let response = events(State(Source {
-            sample_name: Arc::from("cadence"),
-            updates: receiver,
-        }))
-        .await
-        .into_response();
+        let response = events(Arc::from("cadence"), receiver).into_response();
         let mut body = response.into_body().into_data_stream();
         let mut buffered = String::new();
         let started = time::Instant::now();
@@ -561,12 +564,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn stopping_bypasses_pending_progress_cadence_with_newest_counts() {
         let (updates, receiver) = watch::channel(progress(0, 0));
-        let response = events(State(Source {
-            sample_name: Arc::from("cadence"),
-            updates: receiver,
-        }))
-        .await
-        .into_response();
+        let response = events(Arc::from("cadence"), receiver).into_response();
         let mut body = response.into_body().into_data_stream();
         let mut buffered = String::new();
         let started = time::Instant::now();

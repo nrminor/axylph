@@ -96,8 +96,22 @@ pub enum Error {
     /// Starting a session requires a running Tokio runtime.
     #[error("session startup requires a Tokio runtime")]
     MissingRuntime,
-    /// Shutdown closed the session without requesting a final result.
-    #[error("session was shut down without a finish outcome")]
+    /// No profiling session is active. Admission remains open.
+    #[error("start a profiling session before requesting a final profile")]
+    NoSession,
+    /// The expected profiling session is no longer current.
+    #[error("the active session changed; check the current profile")]
+    SessionConflict,
+    /// A handoff cannot overlap another change or interrupt an upload.
+    #[error(
+        "an upload or session change is in progress, or the evidence advanced; check the current profile"
+    )]
+    SessionBusy,
+    /// Could not allocate a new profiling identity.
+    #[error("session identity generation failed: {0}")]
+    SessionIdentity(#[source] getrandom::Error),
+    /// A terminal operation already closed admission.
+    #[error("the sample is closed")]
     SessionClosed,
     /// Scientific sketch configuration or accumulation failed.
     #[error(transparent)]

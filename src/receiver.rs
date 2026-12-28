@@ -26,7 +26,8 @@ use tokio::{
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
-    Error, IngestionId, Limits, Observation, ProcessedCheckpoint, Progress, SessionState, protocol,
+    Error, IngestionId, Limits, Observation, ProcessedCheckpoint, Progress, SessionId,
+    SessionState, protocol,
 };
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -101,7 +102,7 @@ struct SketchState {
     failure: Option<Arc<Error>>,
 }
 
-/// Scientific input and checkpoint captured together for a periodic calculation.
+/// Scientific input and checkpoint captured together for one calculation.
 pub struct ProfileCapture {
     /// Clone of the marker map, preserving its iteration order.
     pub(crate) sketch: SequencesSketch,
@@ -131,21 +132,27 @@ impl Ingestion {
         Ok(())
     }
 
-    /// Close admission once and return the winning terminal intent.
-    pub(crate) fn close(&self, reason: CloseReason) -> CloseReason {
-        let mut selected = reason;
+    /// Return the winning intent, or None if there is no session to finish.
+    pub(crate) fn close(&self, reason: CloseReason) -> Option<CloseReason> {
+        let mut selected = None;
         // The first request closes admission and fixes the terminal intent before
         // notifying the worker. Shutdown cannot downgrade an accepted finish.
         self.closed.send_if_modified(|closed| {
             if let Some(previous) = *closed {
-                selected = previous;
+                selected = Some(previous);
                 return false;
             }
-            *closed = Some(reason);
-            self.observations.send_modify(|observation| {
+            // Check the active session and close admission under the same
+            // write lock that publishes a handoff. Either can win, never both.
+            self.observations.send_if_modified(|observation| {
+                if reason == CloseReason::Finish && observation.session_id().is_none() {
+                    return false;
+                }
+                selected = Some(reason);
+                *closed = selected;
                 Arc::make_mut(observation).state = SessionState::Stopping;
-            });
-            true
+                true
+            })
         });
         selected
     }
@@ -155,24 +162,41 @@ impl Ingestion {
         let _idle = self.work.lock().await;
     }
 
-    /// Capture newer input while admission remains open, or return no work.
+    /// Reject a busy or stale request before scheduling expensive work.
+    pub(crate) fn check_change(&self, expected: Option<SessionId>) -> Result<(), Error> {
+        self.check_admission(&self.observations.borrow(), expected)
+    }
+
+    /// The same check under the observation write lock decides publication.
+    pub(crate) fn check_admission(
+        &self,
+        view: &Observation,
+        expected: Option<SessionId>,
+    ) -> Result<(), Error> {
+        if view.state() != SessionState::Open {
+            return Err(Error::SessionClosed);
+        }
+        if view.session_id() != expected {
+            return Err(Error::SessionConflict);
+        }
+        if self.upload.available_permits() == 0 {
+            return Err(Error::SessionBusy);
+        }
+        Ok(())
+    }
+
+    /// Capture input while admission is open. A new session needs a first
+    /// calculation even for empty or previously analyzed evidence.
     pub(crate) fn capture(
         &self,
-        after: ProcessedCheckpoint,
+        after: Option<ProcessedCheckpoint>,
     ) -> Result<Option<ProfileCapture>, Error> {
         let state = self.state.lock().map_err(|_| Error::SketchPoisoned)?;
-        if self.closed.borrow().is_some() || state.processed.reads <= after.reads {
+        if self.closed.borrow().is_some() || after.is_some_and(|p| state.processed.reads <= p.reads)
+        {
             return Ok(None);
         }
-        // Clone the actual map, not a rebuilt/sorted collection: scientific
-        // inference may depend on its iteration order. No duplicate history is copied.
-        // Anchor cadence here, excluding blocking-pool and sketch-lock waits.
-        let started_at = Instant::now();
-        Ok(Some(ProfileCapture {
-            sketch: state.sketcher.sketch().clone(),
-            checkpoint: state.processed,
-            started_at,
-        }))
+        Ok(Some(state.capture()))
     }
 
     /// Read the authoritative processed prefix under the scientific state lock.
@@ -183,9 +207,9 @@ impl Ingestion {
 
     /// Capture terminal input after admission closes and admitted work drains.
     /// Unlike periodic capture, this also captures an empty sample.
-    pub(crate) fn capture_terminal(&self) -> Result<(SequencesSketch, ProcessedCheckpoint), Error> {
+    pub(crate) fn capture_terminal(&self) -> Result<ProfileCapture, Error> {
         let state = self.state.lock().map_err(|_| Error::SketchPoisoned)?;
-        Ok((state.sketcher.sketch().clone(), state.processed))
+        Ok(state.capture())
     }
 
     fn extend(&self, sequences: &BinaryArray) -> Result<(), Status> {
@@ -224,6 +248,16 @@ impl ProcessedCheckpoint {
 }
 
 impl SketchState {
+    fn capture(&self) -> ProfileCapture {
+        // Anchor cadence before copying, excluding blocking-pool and lock waits.
+        // Preserve the marker map's iteration order, not duplicate history.
+        ProfileCapture {
+            started_at: Instant::now(),
+            sketch: self.sketcher.sketch().clone(),
+            checkpoint: self.processed,
+        }
+    }
+
     fn check(&self) -> Result<(), Status> {
         if let Some(error) = &self.failure {
             return Err(Status::failed_precondition(format!(
@@ -495,12 +529,19 @@ impl FlightService for Receiver {
         &self,
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
-        self.ingestion.check_open()?;
-        let permit = Arc::new(
-            Arc::clone(&self.ingestion.upload)
+        // Pair admission with check_change under the observation lock. No
+        // database loading or profile calculation runs under that lock.
+        let permit = {
+            let current = self.ingestion.observations.borrow();
+            if current.state() != SessionState::Open {
+                return Err(Status::unavailable("session read admission is closed"));
+            }
+            let permit = Arc::clone(&self.ingestion.upload)
                 .try_acquire_owned()
-                .map_err(|_| Status::resource_exhausted("another upload is active"))?,
-        );
+                .map_err(|_| Status::resource_exhausted("another upload is active"))?;
+            drop(current);
+            Arc::new(permit)
+        };
         let ingestion = Arc::clone(&self.ingestion);
         let validation_ingestion = Arc::clone(&ingestion);
         let check_permit = Arc::clone(&permit);

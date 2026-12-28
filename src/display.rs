@@ -226,7 +226,7 @@ fn startup_banner(info: &StartupBanner<'_>, color: bool) -> String {
         width,
         color,
         "",
-        if info.profiling.is_some() {
+        if info.reference.is_some() {
             "profiling"
         } else {
             "sketch only"
@@ -304,60 +304,85 @@ fn count(value: u64) -> String {
     output
 }
 
-/// Builds the server's current status lines.
-pub fn server_lines(
-    reads: u64,
-    bases: u64,
-    observation: Option<&Observation>,
-    profiling: bool,
-    error: bool,
-    listening: bool,
-) -> Vec<String> {
-    let admission = if !listening
-        || observation
-            .is_some_and(|o| o.state() != SessionState::Open || o.ingestion_error().is_some())
-        || error
-    {
-        "closed"
-    } else {
-        "open"
-    };
-    let (profile, coverage) = if !profiling {
-        ("disabled", None)
-    } else if let Some(obs) = observation {
-        if let Some(Ok(snapshot)) = obs.finish_outcome() {
-            ("final", Some(snapshot.checkpoint().reads()))
-        } else if obs.finish_outcome().is_some_and(Result::is_err) {
-            ("finish failed", None)
-        } else if let Some(snapshot) = obs.snapshot() {
-            ("available", Some(snapshot.checkpoint().reads()))
-        } else {
-            ("awaiting", None)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServerPhase {
+    Listening,
+    Draining,
+    Stopped,
+}
+
+pub struct ServerStatus<'a> {
+    pub reads: u64,
+    pub bases: u64,
+    pub observation: Option<&'a Observation>,
+    pub ingestion_failed: bool,
+    pub phase: ServerPhase,
+}
+
+impl ServerStatus<'_> {
+    fn profile(&self) -> (&'static str, Option<u64>) {
+        let Some(obs) = self.observation.filter(|o| o.session_id().is_some()) else {
+            return ("disabled", None);
+        };
+        match (obs.finish_outcome(), obs.snapshot()) {
+            (Some(Ok(snapshot)), _) => ("final", Some(snapshot.checkpoint().reads())),
+            (Some(Err(_)), _) => ("finish failed", None),
+            (None, Some(snapshot)) => ("available", Some(snapshot.checkpoint().reads())),
+            (None, None) => ("awaiting", None),
         }
-    } else {
-        ("awaiting", None)
-    };
-    vec![
-        "Processed".to_owned(),
-        format!("{} reads", count(reads)),
-        format!("{} bases", count(bases)),
-        format!("Admission: {admission}"),
-        format!("Profile: {profile}"),
-        coverage.map_or_else(String::new, |reads| {
-            format!("Covers: {} reads", count(reads))
-        }),
-        if listening {
-            "Server: listening"
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let listening = self.phase == ServerPhase::Listening;
+        let admission = if listening
+            && !self.ingestion_failed
+            && self
+                .observation
+                .is_none_or(|o| o.state() == SessionState::Open)
+        {
+            "open"
         } else {
-            "Server: stopped"
+            "closed"
+        };
+        let (profile, coverage) = self.profile();
+        let mut lines = vec![
+            "Processed".to_owned(),
+            format!("{} reads", count(self.reads)),
+            format!("{} bases", count(self.bases)),
+            format!("Admission: {admission}"),
+            format!("Profile: {profile}"),
+            coverage.map_or_else(String::new, |reads| {
+                format!("Covers: {} reads", count(reads))
+            }),
+            if listening {
+                "Server: listening"
+            } else {
+                "Server: stopped"
+            }
+            .to_owned(),
+        ];
+        if let Some(reference) = self.observation.and_then(Observation::reference) {
+            lines.push(format!("Reference: {reference}"));
         }
-        .to_owned(),
-    ]
+        if let Some(id) = self.observation.and_then(Observation::session_id) {
+            lines.push(format!("Session: {:.12}", id.to_string()));
+        }
+        lines
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{count, sanitize, server_lines};
+    use std::time::Duration;
+
+    use axylph::{Limits, Server, ServerSettings};
+    use color_eyre::eyre::ensure;
+    use sylph::{
+        profile::{ProfileOptions, Profiler},
+        read_sketch::SketchParams,
+    };
+
+    use super::{ServerPhase, ServerStatus, count, sanitize};
 
     #[cfg(feature = "hud")]
     #[test]
@@ -441,24 +466,91 @@ mod tests {
     }
 
     #[test]
-    fn exact_counts_and_profile_states() {
+    fn exact_counts_and_admission() {
         assert_eq!(count(u64::MAX), "18,446,744,073,709,551,615");
-        let disabled = server_lines(1234, 5678, None, false, false, true).join(" ");
+        let mut status = ServerStatus {
+            reads: 1234,
+            bases: 5678,
+            observation: None,
+            ingestion_failed: false,
+            phase: ServerPhase::Listening,
+        };
+        let disabled = status.lines().join(" ");
         assert!(disabled.contains("1,234 reads"));
         assert!(disabled.contains("5,678 bases"));
         assert!(disabled.contains("Profile: disabled"));
-        let awaiting = server_lines(0, 0, None, true, false, false).join(" ");
-        assert!(awaiting.contains("Admission: closed"));
-        assert!(awaiting.contains("Profile: awaiting"));
-        assert!(awaiting.contains("Server: stopped"));
-        let finished = server_lines(0, 0, None, true, true, true).join(" ");
-        assert!(finished.contains("Admission: closed"));
-        assert!(finished.contains("Server: listening"));
+        assert!(disabled.contains("Admission: open"));
+
+        status.ingestion_failed = true;
+        let failed = status.lines().join(" ");
+        assert!(failed.contains("Admission: closed"));
+        assert!(failed.contains("Server: listening"));
+
+        status.ingestion_failed = false;
+        status.phase = ServerPhase::Draining;
+        let draining = status.lines().join(" ");
+        assert!(draining.contains("Admission: closed"));
+        assert!(draining.contains("Server: stopped"));
+    }
+
+    #[tokio::test]
+    async fn startup_and_finish_show_the_same_reference_and_session() -> color_eyre::Result<()> {
+        let (initial, terminal) = {
+            let profiler = Profiler::open_syldb(
+                "tests/fixtures/profile/reference.syldb",
+                ProfileOptions::default(),
+                1,
+            )?;
+            let server = Server::start(ServerSettings {
+                sample_name: "display".into(),
+                sketch_params: SketchParams {
+                    c: 20,
+                    ..SketchParams::default()
+                },
+                limits: Limits::default(),
+                refresh_interval: Duration::from_secs(60),
+                profiler: Some(profiler),
+            })?;
+            let initial = server.current();
+            server.finish().await?;
+            (initial, server.current())
+        };
+        let status = ServerStatus {
+            reads: 0,
+            bases: 0,
+            observation: Some(&initial),
+            ingestion_failed: false,
+            phase: ServerPhase::Listening,
+        };
+        let id = initial.session_id().expect("startup must create a session");
+        let short_id: String = id.to_string().chars().take(12).collect();
+        let identity = format!("Reference: startup Session: {short_id}");
+        let waiting = status.lines().join(" ");
+        ensure!(waiting.contains("Profile: awaiting") && waiting.contains(&identity));
+
+        let finished = ServerStatus {
+            observation: Some(&terminal),
+            ..status
+        }
+        .lines()
+        .join(" ");
+        ensure!(finished.contains(&identity));
+        ensure!(finished.contains("Admission: closed"));
+        ensure!(finished.contains("Profile: final Covers: 0 reads"));
+        ensure!(finished.contains("Server: listening"));
+        Ok(())
     }
 
     #[test]
     fn largest_counts_fit_a_forty_column_terminal() {
-        let lines = server_lines(u64::MAX, u64::MAX, None, true, false, true);
+        let lines = ServerStatus {
+            reads: u64::MAX,
+            bases: u64::MAX,
+            observation: None,
+            ingestion_failed: false,
+            phase: ServerPhase::Listening,
+        }
+        .lines();
         assert!(lines.iter().all(|line| line.len() <= 40));
         assert!(
             lines

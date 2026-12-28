@@ -24,8 +24,8 @@ pub use error::Error;
 pub use protocol::IngestionId;
 pub use receiver::{IngestionStatus, Receiver};
 pub use session::{
-    Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, Session, SessionBuilder,
-    SessionState,
+    Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, Server, ServerSettings,
+    Session, SessionBuilder, SessionId, SessionState,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use watch::{

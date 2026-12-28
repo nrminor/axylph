@@ -1,6 +1,8 @@
 //! Receiver identity discovery and fail-closed upload admission over real Flight.
 
-use std::{collections::HashMap, future::Future, io::Cursor, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, future::Future, io::Cursor, path::Path, sync::Arc, time::Duration,
+};
 
 use arrow_array::{BinaryArray, RecordBatch};
 use arrow_flight::{
@@ -8,11 +10,17 @@ use arrow_flight::{
     error::FlightError,
 };
 use arrow_schema::{DataType, Field, Schema};
-use axylph::{Client, Error, IngestionId, Limits, Progress, Receiver};
+use axylph::{Client, Error, IngestionId, Limits, Progress, Receiver, Server, ServerSettings};
 use color_eyre::eyre::{Result, ensure, eyre};
 use futures_util::{TryStreamExt, stream};
+use sylph::profile::{ProfileOptions, Profiler};
 use sylph::read_sketch::{Deduplication, ReadSketcher, SketchParams};
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, transport::Endpoint};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -536,4 +544,77 @@ fn ingestion_identity_serde_is_exactly_sixteen_bytes() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn upload_receipts_are_not_session_boundaries() -> Result<()> {
+    let load = |name: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/profile")
+            .join(name);
+        Profiler::open_syldb(path, ProfileOptions::default(), 1)
+    };
+    let server = Server::start(ServerSettings {
+        sample_name: "identity".to_owned(),
+        limits: Limits::default(),
+        sketch_params: SketchParams {
+            c: 20,
+            ..SketchParams::default()
+        },
+        refresh_interval: Duration::from_secs(60),
+        profiler: Some(load("reference.syldb")?),
+    })?;
+    let a = server
+        .current()
+        .session_id()
+        .ok_or_else(|| eyre!("missing startup session"))?;
+    let receiver = server.receiver();
+    let identity = receiver.ingestion_id()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let result = serve_during(listener, &receiver, async {
+        let channel = Endpoint::from_shared(endpoint)?.connect().await?;
+        let mut client = FlightClient::new(channel);
+        let (mut schema, batch) = encoded_read().await?;
+        schema.flight_descriptor =
+            Some(FlightDescriptor::new_cmd(raw_identity(&mut client).await?));
+        let (sender, input) = mpsc::channel(2);
+        sender.try_send(Ok(schema))?;
+        sender.try_send(Ok(batch.clone()))?;
+        let mut replies = client.do_put(ReceiverStream::new(input)).await?;
+        let partial = replies
+            .try_next()
+            .await?
+            .ok_or_else(|| eyre!("no batch receipt"))?;
+        let progress: Progress = serde_json::from_slice(&partial.app_metadata)?;
+        ensure!(!progress.complete && progress.reads == 1);
+
+        // Keep the stream open while both requests resolve. Neither can wait
+        // for EOF, revoke admission, or change the profiler behind this upload.
+        ensure!(matches!(
+            server.handoff(a, load("b.syldb")?).await,
+            Err(Error::SessionBusy)
+        ));
+        ensure!(matches!(
+            server.end_session(a).await,
+            Err(Error::SessionBusy)
+        ));
+        sender.send(Ok(batch)).await?;
+        drop(sender);
+        let remaining: Vec<_> = replies.try_collect().await?;
+        let receipt = remaining.last().ok_or_else(|| eyre!("no EOF receipt"))?;
+        let progress: Progress = serde_json::from_slice(&receipt.app_metadata)?;
+        ensure!(progress.complete && progress.reads == 2 && progress.bases == 4);
+        ensure!(server.current().session_id() == Some(a));
+
+        let b = server.handoff(a, load("b.syldb")?).await?;
+        let snapshot = server.finish().await?;
+        ensure!(a != b && snapshot.session_id() == b && snapshot.checkpoint().reads() == 2);
+        ensure!(receiver.ingestion_id()? == identity);
+        Ok(())
+    })
+    .await;
+    timeout(DEADLINE, server.shutdown()).await??;
+    drop(server);
+    result
 }
