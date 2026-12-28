@@ -19,6 +19,10 @@ use axylph::{
     UploadPauseCause, UploadPauseId, UploadRecoveryAction, WatchError, WatchSettings,
 };
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use proptest::{
+    prop_assert_eq, proptest,
+    test_runner::{Config, FileFailurePersistence},
+};
 use serde_json::Value;
 use sylph::read_sketch::{Deduplication, ReadSketcher, SketchParams};
 use tokio::{net::TcpListener, time::timeout};
@@ -32,6 +36,25 @@ const ATTEMPT: &str = concat!(
 const BATCH: &str = r#"{"Receipt":{"reads":1,"bases":4,"complete":false}}"#;
 const EOF: &str = r#"{"Receipt":{"reads":1,"bases":4,"complete":true}}"#;
 const COMPLETED: &str = r#"{"Outcome":{"Completed":{"reads":1,"bases":4,"complete":true}}}"#;
+
+proptest! {
+    #![proptest_config(Config::with_failure_persistence(
+        FileFailurePersistence::WithSource("proptest-regressions"),
+    ))]
+
+    #[test]
+    fn attempt_ids_agree_in_urls_and_saved_json(number: u64) {
+        let text = number.to_string();
+        let from_url = text.parse::<UploadAttemptId>().ok();
+        let from_json = serde_json::from_str::<UploadAttemptId>(&text).ok();
+        prop_assert_eq!(from_url, from_json);
+        prop_assert_eq!(from_url.is_some(), number > 0 && i64::try_from(number).is_ok());
+        if let Some(id) = from_url {
+            prop_assert_eq!(id.to_string(), text);
+            prop_assert_eq!(serde_json::to_value(id).ok(), Some(Value::from(number)));
+        }
+    }
+}
 
 struct Run {
     root: PathBuf,

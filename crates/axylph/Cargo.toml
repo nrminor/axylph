@@ -44,6 +44,7 @@ libc = "=0.2.191"
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "cache"] }
 
 [dev-dependencies]
+proptest.workspace = true
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
 syn = { version = "=2.0.119", features = ["full", "visit"] }
 tokio = { version = "=1.54.1", features = ["test-util", "process"] }
