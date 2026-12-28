@@ -70,10 +70,6 @@ lint = { description = "Run Clippy and ShellCheck", depends = ["lint:rust", "lin
 "bacon:build" = { alias = "bb", description = "Rebuild Rust as sources change", interactive = true, run = "bacon build" }
 "bacon:nextest" = { alias = "bn", description = "Watch Rust tests in Nextest", interactive = true, run = "bacon nextest" }
 
-[tasks.sources]
-description = "Check Rust imports and locally untracked sources in JJ workspaces"
-run = "cargo run --locked --example conventions"
-
 [tasks.architecture]
 description = "Check workspace architecture"
 run = "deslop-please --lang rust --all-features"

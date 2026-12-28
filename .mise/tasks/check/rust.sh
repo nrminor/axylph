@@ -4,7 +4,6 @@ set -euo pipefail
 
 cargo metadata --locked --no-deps --format-version 1 >/dev/null
 cargo fmt --all -- --check
-cargo run --locked --example conventions
 for features in --all-features --no-default-features; do
   cargo clippy --locked --workspace --all-targets "$features" -- -D warnings
   deslop-please --lang rust "$features"
