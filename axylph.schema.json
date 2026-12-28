@@ -24,6 +24,9 @@
     },
     "serve": {
       "$ref": "#/definitions/FileServe"
+    },
+    "watch": {
+      "$ref": "#/definitions/WatchOptions"
     }
   },
   "additionalProperties": false,
@@ -85,6 +88,40 @@
           "minimum": 0
         },
         "sample": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "WatchOptions": {
+      "type": "object",
+      "properties": {
+        "control_address": {
+          "description": "Required loopback IP and nonzero port for authenticated watcher control.",
+          "type": "string"
+        },
+        "control_token_file": {
+          "description": "Required private file outside the input tree containing a 64-hex-digit token.",
+          "type": "string"
+        },
+        "quiet_ms": {
+          "description": "Required stability interval in milliseconds. Quiet does not prove closure.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "recursive": {
+          "description": "Include non-hidden subdirectories (default: false).",
+          "type": "boolean"
+        },
+        "scan_ms": {
+          "description": "Milliseconds between directory scans (default: 1000).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "server": {
+          "description": "HTTP address of the Flight service (default: `http://127.0.0.1:50051`).",
           "type": "string"
         }
       },

@@ -6,8 +6,12 @@ mod finish;
 mod server;
 
 use std::{fs::File, process::ExitCode};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::{io::Write, path::PathBuf};
 
 use axylph::Client;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use axylph::{FastqWatcher, WatchSettings};
 use color_eyre::eyre::WrapErr;
 use config::Command;
 
@@ -32,6 +36,13 @@ async fn run(cli: config::Resolved) -> color_eyre::Result<ExitCode> {
     let mut display = display::Display::new(cli.display);
     match cli.command {
         Command::Schema => {}
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Watch {
+            directory,
+            settings,
+        } => {
+            return watch_command(directory, settings, &display).await;
+        }
         Command::Finish { server } => return finish_command(&server, &mut display).await,
         Command::Serve(settings) => {
             server::run(settings, &mut display).await?;
@@ -87,6 +98,46 @@ async fn run(cli: config::Resolved) -> color_eyre::Result<ExitCode> {
             }
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn watch_command(
+    directory: PathBuf,
+    settings: Option<WatchSettings>,
+    display: &display::Display,
+) -> color_eyre::Result<ExitCode> {
+    let mut signals = server::Signals::new().wrap_err("install shutdown signals")?;
+    let watch = async {
+        let watcher = match settings {
+            Some(settings) => FastqWatcher::create(&directory, settings).await,
+            None => FastqWatcher::open(&directory).await,
+        }
+        .wrap_err_with(|| format!("could not start watcher run {}", directory.display()))?;
+        let status = watcher.status();
+        display.message(&format!(
+            "Watcher {}; configured control {}",
+            status.run, status.control_address
+        ));
+        watcher
+            .run()
+            .await
+            .wrap_err_with(|| format!("watcher run {}", directory.display()))
+    };
+    let stopped = tokio::select! {
+        result = watch => result?,
+        signal = signals.wait() => {
+            signal?;
+            display.message("Interrupted. Use axylph resume for a saved run. Accepted reads are not rolled back.");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    display.message(&format!(
+        "Watcher stopped; {} unresolved. Stop does not finalize the sample.",
+        stopped.unresolved
+    ));
+    let json = serde_json::to_string(&stopped)?;
+    display.suspend_output(|| writeln!(std::io::stdout().lock(), "{json}"))?;
     Ok(ExitCode::SUCCESS)
 }
 

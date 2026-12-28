@@ -40,6 +40,55 @@ Each upload adds to the same sample. You can run the client alongside your seque
 axylph send reads-003.fastq.gz --server http://sequencer-backend:50051
 ```
 
+### Watch a directory instead
+
+On macOS and Linux, `watch` sends existing and newly published `.fastq` and `.fastq.gz` files one at a time, in path order. Start the receiver first. Use a fresh run directory and a private token file **outside** the input tree. Don't also `send` the same files: each upload counts.
+
+```sh
+# Once, from the directory containing fastq_pass:
+mkdir -m 700 .axylph && (umask 077; openssl rand -hex 32 > .axylph/control.token)
+
+axylph watch fastq_pass .axylph/run-001 \
+  --quiet-ms 30000 --recursive true \
+  --control-address 127.0.0.1:50101 \
+  --control-token-file .axylph/control.token
+```
+
+The quiet period is required. Thirty seconds without an observed change **doesn't prove the writer has finished**. Prefer writing to `reads.fastq.part` and renaming it to `reads.fastq` when complete. The watcher skips hidden entries and symlinks. Use trusted local storage and at most 16,384 entries per scan, including ignored entries.
+
+Ctrl-C or SIGTERM interrupts the watcher with a nonzero exit and no result on stdout. Keep the run directory and token file in place. To continue, use the same run, not a new one:
+
+```sh
+axylph resume .axylph/run-001
+```
+
+`resume` uses the saved transfer settings. The run records delivery history, not the receiver's sample. The watcher checks the receiver's identity to prevent sending to a replacement or assuming it has the earlier reads.
+
+### Inspect a running watcher and resolve a pause
+
+The watcher prints its run ID and configured loopback address on stderr. From another terminal in the same directory, query that address, **not** the receiver's port:
+
+```sh
+# Pass the token on stdin rather than in curl's command line.
+control() {
+  printf 'Authorization: Bearer %s\n' "$(cat .axylph/control.token)" |
+    curl -q --noproxy '*' -fsS -H @- "$@"
+}
+control http://127.0.0.1:50101/status
+```
+
+An uncertain upload or a change to a previously completed or skipped file pauses the queue. Check `pause`, `active`, `pending` and `unresolved`. Even with zero receipts, the receiver may have accepted reads. For history, request `/status?attempts=true` or `/status?pauses=true`.
+
+Only decide the **current** pause. Substitute `run` and `pause.id` from the same status response:
+
+```sh
+control -H 'Content-Type: application/json' \
+  -d '{"run":"<run-id>","action":"skip"}' \
+  'http://127.0.0.1:50101/pauses/<pause-id>/decision'
+```
+
+`skip` continues without resending that observation; it remains unresolved. Use `"action":"stop"` instead to close this run permanently. Stop prints one JSON summary on the watcher's stdout. `resume` then prints the same summary and exits. Neither action rolls back reads, finishes the sample, or shuts down the receiver.
+
 ## Follow the profile
 
 To see the updating profile, open another terminal and subscribe to the running server. For example, with curl:
@@ -54,7 +103,7 @@ The server exposes all three interfaces on the same address and port:
 
 | Interface | Purpose |
 | --- | --- |
-| Arrow Flight `DoPut` | Receive read batches from `axylph send`. |
+| Arrow Flight `DoPut` | Receive read batches from `axylph send` or `axylph watch`. |
 | `GET /events` | Stream status and cumulative profiles as Server-Sent Events. |
 | `POST /finish` | Return the final profile, used by `axylph finish`. |
 
@@ -62,7 +111,7 @@ The observation and finish endpoints require profiling to be enabled.
 
 ## Save the result
 
-Axylph runs indefinitely by default unless you tell it to shut down. To do so, finish the sample and save its final profile as JSON with:
+Once all intended files have uploaded, interrupt any idle watcher before finishing the sample. `finish` closes ingestion and saves the final profile as JSON without shutting down the server:
 
 ```sh
 axylph finish > result.json
@@ -81,11 +130,15 @@ The same executable runs both sides of the connection:
 axylph                       # Start the server using configured settings.
 axylph serve                 # Explicit server mode; equivalent to the above.
 axylph send reads.fastq.gz    # Add reads to the sample.
+axylph watch fastq_pass .axylph/run-001  # With [watch] configured; new run only.
+axylph resume .axylph/run-001            # Reopen the same run after interruption.
 axylph finish > result.json  # Finish the sample and save its profile.
 axylph schema > axylph.schema.json
 
 axylph serve --help
 axylph send --help
+axylph watch --help
+axylph resume --help
 axylph finish --help
 ```
 
@@ -111,6 +164,14 @@ refresh_interval_ms = 1000
 
 [send]
 server = "http://127.0.0.1:50051"
+
+[watch]
+server = "http://127.0.0.1:50051"
+quiet_ms = 30000
+scan_ms = 1000
+recursive = true
+control_address = "127.0.0.1:50101"
+control_token_file = ".axylph/control.token"
 
 [finish]
 server = "http://127.0.0.1:50051"
@@ -139,16 +200,15 @@ AXYLPH_SERVER=http://sequencer-backend:50051 axylph send reads.fastq.gz
 AXYLPH_SERVER=http://sequencer-backend:50051 axylph finish > result.json
 ```
 
-Command-line arguments override `AXYLPH_*` environment variables, which override TOML settings and defaults. Without `--config`, Axylph uses `AXYLPH_CONFIG` or looks for `axylph.toml` in the invocation directory. Relative reference paths in TOML are resolved from that file's directory; argument and environment paths are relative to the invocation directory.
+Command-line arguments override `AXYLPH_*` environment variables, which override TOML settings and defaults. Without `--config`, Axylph uses `AXYLPH_CONFIG` or looks for `axylph.toml` in the invocation directory. Relative reference and token paths in TOML are resolved from that file's directory; argument and environment paths are relative to the invocation directory.
+
+For `watch`, set `quiet_ms`, `control_address` and `control_token_file` in the file or via overrides. The address must use a numeric loopback IP and nonzero port. The token file must contain 64 hex digits with an optional final newline, have no other hard links and grant no group or other permissions. Both intervals must be positive and at most 24 hours. Scans default to every second without recursion. Use `AXYLPH_SERVER` for the receiver and `AXYLPH_WATCH_` plus the uppercase key for other settings, e.g. `AXYLPH_WATCH_QUIET_MS`.
 
 Other environment overrides are `AXYLPH_LISTEN`, `AXYLPH_REFRESH_INTERVAL_MS`, `AXYLPH_DEDUP` (`true` or `false`), `AXYLPH_BATCH_BYTES`, `AXYLPH_BATCH_READS`, and `AXYLPH_DISPLAY` (the root TOML `display` setting). Axylph reads the process environment rather than loading `.env` files. Generate the schema with `axylph schema > axylph.schema.json` to enable editor validation using the comment above.
 
 ## Roadmap
 
-The next two priorities are:
-
-1. **Automatically send new FASTQ files.** Watch instrument or basecaller output directories, identify completed files, and queue them for upload.
-2. **Change references without restarting.** Attach, replace, or remove a reference on a running server, and profile the same compatible sample evidence against different databases.
+Next: **change references without restarting.** Attach, replace, or remove a reference on a running server, and profile the same compatible sample evidence against different databases.
 
 Further work on the roadmap, with scope and ordering still open:
 

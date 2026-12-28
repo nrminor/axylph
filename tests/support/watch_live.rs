@@ -1,4 +1,7 @@
 //! Live runs use a real Flight receiver and the authenticated loopback interface.
+#[path = "watch_cli.rs"]
+mod cli;
+
 use super::{Run, TOKEN, receiver};
 use axum::{
     Router,
