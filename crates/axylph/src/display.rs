@@ -392,12 +392,9 @@ impl ServerStatus<'_> {
 mod tests {
     use core::time::Duration;
 
-    use axylph::{Limits, Server, ServerSettings};
+    use axylph::Server;
     use color_eyre::eyre::ensure;
-    use sylph::{
-        profile::{ProfileOptions, Profiler},
-        read_sketch::SketchParams,
-    };
+    use sylph::profile::{ProfileOptions, Profiler};
 
     use super::{ServerPhase, ServerStatus, count, sanitize};
 
@@ -518,16 +515,12 @@ mod tests {
                 ProfileOptions::default(),
                 1,
             )?;
-            let server = Server::start(ServerSettings {
-                sample_name: "display".into(),
-                sketch_params: SketchParams {
-                    c: 20,
-                    ..SketchParams::default()
-                },
-                limits: Limits::default(),
-                refresh_interval: Duration::from_secs(60),
-                profiler: Some(profiler),
-            })?;
+            let server = Server::builder()
+                .sample_name("display")
+                .c(20)
+                .refresh_interval(Duration::from_secs(60))
+                .profiler(profiler)
+                .start()?;
             let initial = server.current();
             server.finish().await?;
             (initial, server.current())

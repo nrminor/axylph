@@ -3,8 +3,8 @@ use core::{fmt::Write, future, mem::DropGuard, num::NonZeroUsize, time::Duration
 use std::{collections::BTreeMap, io::Cursor, path::Path, sync::Arc};
 
 use axylph::{
-    Client, Error, Limits, ProfileSnapshot, Server, ServerSettings, Session, SessionBuilder,
-    SessionId, SessionState,
+    Client, Error, Limits, ProfileSnapshot, Server, Session, SessionBuilder, SessionId,
+    SessionState,
 };
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures_util::{FutureExt, StreamExt};
@@ -49,17 +49,44 @@ async fn builder_requires_both_named_inputs_before_starting() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn server_checks_the_final_configuration_before_spawning() -> Result<()> {
+    ensure!(matches!(
+        Server::builder().start(),
+        Err(Error::MissingSampleName)
+    ));
+    for interval in [Duration::ZERO, Duration::MAX] {
+        let server = Server::builder()
+            .sample_name("lake")
+            .refresh_interval(interval);
+        ensure!(matches!(server.start(), Err(Error::InvalidRefreshInterval)));
+    }
+    let params = SketchParams {
+        c: 0,
+        ..SketchParams::default()
+    };
+    let server = || Server::builder().sample_name("lake");
+    let invalid = server().c(20).sketch_params(params);
+    ensure!(matches!(invalid.start(), Err(Error::Sketch(_))));
+
+    // Fixing c last passes configuration validation and reaches the runtime check.
+    let corrected = server().sketch_params(params).c(20);
+    ensure!(matches!(corrected.start(), Err(Error::MissingRuntime)));
+
+    let incompatible = server().c(21).profiler(load("reference.syldb")?);
+    ensure!(matches!(
+        incompatible.start(),
+        Err(Error::Profile(ProfileError::IncompatibleSketch { .. }))
+    ));
+    Ok(())
+}
+
 fn server() -> Result<Server> {
-    Ok(Server::start(ServerSettings {
-        sample_name: "synthetic-sample".into(),
-        sketch_params: SketchParams {
-            c: 20,
-            ..SketchParams::default()
-        },
-        limits: Limits::default(),
-        refresh_interval: Duration::from_secs(60),
-        profiler: None,
-    })?)
+    Ok(Server::builder()
+        .sample_name("synthetic-sample")
+        .c(20)
+        .refresh_interval(Duration::from_secs(60))
+        .start()?)
 }
 
 #[test]
@@ -88,16 +115,11 @@ fn a_failed_worker_stops_admission_and_publishes_its_cause_without_a_waiter() ->
     let worker = Builder::new_multi_thread().worker_threads(1).build()?;
     let server = {
         let _runtime = worker.enter();
-        Server::start(ServerSettings {
-            sample_name: "test".into(),
-            sketch_params: SketchParams {
-                c: 20,
-                ..SketchParams::default()
-            },
-            limits: Limits::default(),
-            refresh_interval: Duration::from_secs(1),
-            profiler: Some(load("reference.syldb")?),
-        })?
+        Server::builder()
+            .sample_name("test")
+            .c(20)
+            .profiler(load("reference.syldb")?)
+            .start()?
     };
 
     // Bound the observation wait independently of the failed runtime.

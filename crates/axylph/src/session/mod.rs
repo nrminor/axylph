@@ -9,13 +9,15 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use futures_util::Stream;
 use sylph::{
     profile::Profiler,
-    read_sketch::{Deduplication, SketchParams},
+    read_sketch::{Deduplication, ReadSketcher, SketchParams},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
-use crate::{Error, Limits, Observation, ProfileSnapshot, Receiver, SessionId, SessionState};
+use crate::{
+    Error, Limits, Observation, ProfileSnapshot, Receiver, SessionId, SessionState,
+    receiver::Ingestion,
+};
 
-pub use worker::ServerSettings;
 use worker::{Change, Control};
 
 /// Owner of one long-lived sample and at most one active profiling session.
@@ -24,19 +26,11 @@ use worker::{Change, Control};
 /// Accumulate a sample before choosing a reference:
 ///
 /// ```
-/// use core::time::Duration;
-/// use axylph::{Limits, Server, ServerSettings};
-/// use sylph::read_sketch::SketchParams;
+/// use axylph::Server;
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), std::sync::Arc<axylph::Error>> {
-/// let server = Server::start(ServerSettings {
-///     sample_name: "lake".into(),
-///     limits: Limits::default(),
-///     sketch_params: SketchParams::default(),
-///     refresh_interval: Duration::from_secs(1),
-///     profiler: None,
-/// })?;
+/// let server = Server::builder().sample_name("lake").start()?;
 /// assert!(server.current().session_id().is_none());
 /// server.shutdown().await?;
 /// # Ok(())
@@ -49,25 +43,33 @@ pub struct Server {
 }
 
 impl Server {
-    /// Start sample ingestion on the current Tokio runtime with time enabled.
-    /// A failed worker closes admission and publishes its cause in the stopped
-    /// observation even when nobody is waiting for shutdown.
+    /// Configure a new sample. A startup reference is optional.
     ///
-    /// ```no_run
-    /// # use axylph::{Error, ServerSettings};
-    /// # async fn run(settings: ServerSettings) -> Result<(), std::sync::Arc<Error>> {
-    /// let server = axylph::Server::start(settings)?;
-    /// assert_eq!(server.current().state(), axylph::SessionState::Open);
-    /// server.shutdown().await?;
-    /// # Ok(())
-    /// # }
     /// ```
-    ///
-    /// # Errors
-    /// Rejects invalid settings, an incompatible profiler or a missing runtime.
-    pub fn start(settings: ServerSettings) -> Result<Self, Error> {
-        let sample_name = Arc::from(settings.sample_name.as_str());
-        let (receiver, control) = Control::start(settings)?;
+    /// let sample = axylph::Server::builder().sample_name("lake").c(20);
+    /// ```
+    pub fn builder() -> ServerBuilder {
+        ServerBuilder::default()
+    }
+
+    fn new(settings: SessionBuilder) -> Result<Self, Error> {
+        let name = settings.sample_name.ok_or(Error::MissingSampleName)?;
+        let interval = settings.refresh_interval;
+        if interval.is_zero() || Instant::now().checked_add(interval).is_none() {
+            return Err(Error::InvalidRefreshInterval);
+        }
+
+        let sample_name = Arc::from(name.as_str());
+        let sketcher = ReadSketcher::new(settings.sketch_params, "axylph".into(), Some(name))?;
+        let ingestion = Arc::new(Ingestion::new(sketcher));
+        let receiver = Receiver::from_ingestion(settings.limits, Arc::clone(&ingestion));
+        let control = Control::start(
+            ingestion,
+            settings.sketch_params,
+            settings.profiler,
+            interval,
+        )?;
+
         Ok(Self {
             sample_name,
             receiver,
@@ -270,6 +272,123 @@ impl Drop for Server {
     }
 }
 
+/// Configure a sample that can change references between uploads.
+/// Without an initial profiler the server starts in accumulation-only mode.
+///
+/// ```
+/// let sample: axylph::ServerBuilder = axylph::Server::builder().sample_name("lake");
+/// ```
+#[derive(Default)]
+#[must_use]
+pub struct ServerBuilder(SessionBuilder);
+
+impl ServerBuilder {
+    /// Label the sample shared by all sessions (required).
+    ///
+    /// ```
+    /// let sample = axylph::Server::builder().sample_name("lake");
+    /// ```
+    pub fn sample_name(self, name: impl Into<String>) -> Self {
+        Self(self.0.sample_name(name))
+    }
+
+    /// Start profiling immediately instead of waiting for a reference.
+    ///
+    /// ```
+    /// # fn configure(profiler: sylph::profile::Profiler) {
+    /// let sample = axylph::Server::builder().sample_name("lake").profiler(profiler);
+    /// # }
+    /// ```
+    pub fn profiler(self, profiler: Profiler) -> Self {
+        Self(self.0.profiler(profiler))
+    }
+
+    /// Replace decoded per-batch limits (default [`Limits::default`]).
+    ///
+    /// ```
+    /// let limits = axylph::Limits::new(65_536, 128)?;
+    /// let sample = axylph::Server::builder().limits(limits);
+    /// # Ok::<(), axylph::Error>(())
+    /// ```
+    pub fn limits(self, limits: Limits) -> Self {
+        Self(self.0.limits(limits))
+    }
+
+    /// Replace all scientific sketch parameters.
+    ///
+    /// ```
+    /// let params = sylph::read_sketch::SketchParams::default();
+    /// let sample = axylph::Server::builder().sketch_params(params);
+    /// ```
+    pub fn sketch_params(self, params: SketchParams) -> Self {
+        Self(self.0.sketch_params(params))
+    }
+
+    /// Override sampling factor (default 200); must not exceed the minimum reference c.
+    ///
+    /// ```
+    /// let sample = axylph::Server::builder().c(20);
+    /// ```
+    pub fn c(self, c: usize) -> Self {
+        Self(self.0.c(c))
+    }
+
+    /// Override k-mer length (default 31); must match the reference k.
+    ///
+    /// ```
+    /// let sample = axylph::Server::builder().k(21);
+    /// ```
+    pub fn k(self, k: usize) -> Self {
+        Self(self.0.k(k))
+    }
+
+    /// Override single-end duplicate policy (default exact).
+    ///
+    /// ```
+    /// use sylph::read_sketch::Deduplication;
+    ///
+    /// let sample = axylph::Server::builder().deduplication(Deduplication::Disabled);
+    /// ```
+    pub fn deduplication(self, policy: Deduplication) -> Self {
+        Self(self.0.deduplication(policy))
+    }
+
+    /// Set minimum spacing between periodic input-capture starts (default one second).
+    /// Long calculations can run back-to-back; this is not a completion cooldown
+    /// or deadline. Idle input checks use the same interval. Finish bypasses this wait.
+    ///
+    /// ```
+    /// use core::time::Duration;
+    ///
+    /// let sample = axylph::Server::builder().refresh_interval(Duration::from_secs(5));
+    /// ```
+    pub fn refresh_interval(self, interval: Duration) -> Self {
+        Self(self.0.refresh_interval(interval))
+    }
+
+    /// Validate the configuration and start on the current Tokio runtime.
+    /// Enable its time driver for periodic profiling. If the worker fails,
+    /// admission closes and the stopped observation reports the cause even
+    /// when nobody is waiting for shutdown.
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), std::sync::Arc<axylph::Error>> {
+    /// let server = axylph::Server::builder().sample_name("lake").start()?;
+    /// assert_eq!(server.current().state(), axylph::SessionState::Open);
+    /// server.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Rejects a missing name, invalid sketch parameters or interval,
+    /// an incompatible profiler or a missing runtime.
+    pub fn start(self) -> Result<Server, Error> {
+        Server::new(self.0)
+    }
+}
+
 /// Owns one sample's fresh accumulator, periodic profiling, and worker lifetime.
 ///
 /// Call [`Self::shutdown`] to close admission and await admitted work. Dropping
@@ -304,6 +423,10 @@ pub struct Session {
 }
 
 impl Session {
+    const fn new(server: Server) -> Self {
+        Self { server }
+    }
+
     /// Configure a fresh sample with sylph's defaults and one-second capture-start spacing.
     /// Supply a sample name and a profiler before starting.
     ///
@@ -553,20 +676,19 @@ impl SessionBuilder {
     /// # }
     /// ```
     ///
-    ///
     /// # Errors
     /// Rejects a missing name or profiler, invalid or incompatible sketch
     /// settings, an invalid interval, or a missing Tokio runtime. The runtime
     /// must have its time driver enabled.
     pub fn start(self) -> Result<Session, Error> {
-        let server = Server::start(ServerSettings {
-            limits: self.limits,
-            sample_name: self.sample_name.ok_or(Error::MissingSampleName)?,
-            sketch_params: self.sketch_params,
-            profiler: Some(self.profiler.ok_or(Error::MissingProfiler)?),
-            refresh_interval: self.refresh_interval,
-        })?;
-        Ok(Session { server })
+        if self.sample_name.is_none() {
+            return Err(Error::MissingSampleName);
+        }
+        if self.profiler.is_none() {
+            return Err(Error::MissingProfiler);
+        }
+
+        Server::new(self).map(Session::new)
     }
 }
 

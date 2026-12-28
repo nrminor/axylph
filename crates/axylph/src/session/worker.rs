@@ -9,7 +9,7 @@ use futures_util::{
 };
 use sylph::{
     profile::{ProfileError, ProfileOptions, Profiler},
-    read_sketch::{ReadSketcher, SketchParams},
+    read_sketch::SketchParams,
 };
 use tokio::{
     runtime::Handle,
@@ -19,24 +19,9 @@ use tokio::{
 };
 
 use crate::{
-    Error, Limits, Observation, ProcessedCheckpoint, ProfileSnapshot, Receiver, RefreshFailure,
-    SessionId,
+    Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId,
     receiver::{CloseReason, Ingestion, ProfileCapture},
 };
-
-/// Configuration for one sample. The initial session is optional.
-pub struct ServerSettings {
-    /// Label for the sample, not a selector.
-    pub sample_name: String,
-    /// Per-batch limits.
-    pub limits: Limits,
-    /// Fixed for the whole ingestion lifetime.
-    pub sketch_params: SketchParams,
-    /// Minimum spacing of periodic captures within each session.
-    pub refresh_interval: Duration,
-    /// A fixed startup profiler, or none to start accumulating without a session.
-    pub profiler: Option<Profiler>,
-}
 
 // HTTP handlers share the same operations as Rust callers, but retaining a
 // router must not keep the Server owner alive or prevent its Drop from closing.
@@ -80,32 +65,32 @@ struct Request {
 }
 
 impl Control {
-    pub(super) fn start(settings: ServerSettings) -> Result<(Receiver, Self), Error> {
-        let interval = settings.refresh_interval;
-        if interval.is_zero() || Instant::now().checked_add(interval).is_none() {
-            return Err(Error::InvalidRefreshInterval);
-        }
+    pub(super) fn start(
+        ingestion: Arc<Ingestion>,
+        params: SketchParams,
+        profiler: Option<Profiler>,
+        interval: Duration,
+    ) -> Result<Self, Error> {
+        let worker = Worker::new(Arc::clone(&ingestion), params, profiler, interval)?;
+        let runtime = Handle::try_current().map_err(|_| Error::MissingRuntime)?;
 
-        let sketcher = ReadSketcher::new(
-            settings.sketch_params,
-            "axylph".into(),
-            Some(settings.sample_name),
-        )?;
-        let ingestion = Arc::new(Ingestion::new(sketcher));
-        let receiver = Receiver::from_ingestion(settings.limits, Arc::clone(&ingestion));
+        let (changes, incoming) = mpsc::channel(1);
+        let slot = Arc::new(Semaphore::new(1));
 
-        let control = Worker {
+        // Publication must outlive a panic in the worker and must not depend
+        // on a caller awaiting shutdown. Waiters can also drive the same join.
+        let task = runtime.spawn(worker.drive(incoming));
+        let worker = Worker::supervise(Arc::clone(&ingestion), task)
+            .boxed()
+            .shared();
+        runtime.spawn(worker.clone());
+
+        Ok(Self {
             ingestion,
-            params: settings.sketch_params,
-            current: settings
-                .profiler
-                .map(|profiler| Analysis::new(profiler, settings.sketch_params))
-                .transpose()?,
-            cadence: RefreshCadence::new(interval),
-        }
-        .spawn()?;
-
-        Ok((receiver, control))
+            changes,
+            slot,
+            worker,
+        })
     }
 
     pub(super) fn request_shutdown(&self) {
@@ -236,29 +221,24 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(self) -> Result<Control, Error> {
-        let runtime = Handle::try_current().map_err(|_| Error::MissingRuntime)?;
-        let ingestion = Arc::clone(&self.ingestion);
-        if let Some(analysis) = &self.current {
+    fn new(
+        ingestion: Arc<Ingestion>,
+        params: SketchParams,
+        profiler: Option<Profiler>,
+        interval: Duration,
+    ) -> Result<Self, Error> {
+        let current = profiler
+            .map(|profiler| Analysis::new(profiler, params))
+            .transpose()?;
+        if let Some(analysis) = &current {
             ingestion.update_observation(|obs| obs.activate(analysis.id, Arc::from("startup")));
         }
 
-        let (changes, incoming) = mpsc::channel(1);
-        let slot = Arc::new(Semaphore::new(1));
-
-        // Publication must outlive a panic in the worker and must not depend
-        // on a caller awaiting shutdown. Waiters can also drive the same join.
-        let task = runtime.spawn(self.drive(incoming));
-        let worker = Self::supervise(Arc::clone(&ingestion), task)
-            .boxed()
-            .shared();
-        runtime.spawn(worker.clone());
-
-        Ok(Control {
+        Ok(Self {
             ingestion,
-            changes,
-            slot,
-            worker,
+            params,
+            current,
+            cadence: RefreshCadence::new(interval),
         })
     }
 

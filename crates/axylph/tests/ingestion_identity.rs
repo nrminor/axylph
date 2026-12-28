@@ -9,7 +9,7 @@ use arrow_flight::{
     error::FlightError,
 };
 use arrow_schema::{DataType, Field, Schema};
-use axylph::{Client, Error, IngestionId, Limits, Progress, Receiver, Server, ServerSettings};
+use axylph::{Client, Error, IngestionId, Limits, Progress, Receiver, Server};
 use color_eyre::eyre::{Result, ensure, eyre};
 use futures_util::{TryStreamExt, stream};
 use sylph::profile::{ProfileOptions, Profiler};
@@ -553,22 +553,20 @@ async fn upload_receipts_are_not_session_boundaries() -> Result<()> {
             .join(name);
         Profiler::open_syldb(path, ProfileOptions::default(), 1)
     };
-    let server = Server::start(ServerSettings {
-        sample_name: "identity".to_owned(),
-        limits: Limits::default(),
-        sketch_params: SketchParams {
-            c: 20,
-            ..SketchParams::default()
-        },
-        refresh_interval: Duration::from_secs(60),
-        profiler: Some(load("reference.syldb")?),
-    })?;
+    let server = Server::builder()
+        .sample_name("identity")
+        .c(20)
+        .refresh_interval(Duration::from_secs(60))
+        .profiler(load("reference.syldb")?)
+        .start()?;
+
     let a = server
         .current()
         .session_id()
         .ok_or_else(|| eyre!("missing startup session"))?;
     let receiver = server.receiver();
     let identity = receiver.ingestion_id()?;
+
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let result = serve_during(listener, &receiver, async {

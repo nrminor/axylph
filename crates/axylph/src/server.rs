@@ -3,7 +3,7 @@
 use core::{future, net::SocketAddr, num::NonZeroUsize, pin::pin, time::Duration};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-use axylph::{Limits, Observation, Receiver, RefreshFailure, Server, ServerSettings};
+use axylph::{Limits, Observation, Receiver, RefreshFailure, Server};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use futures_util::{Stream, StreamExt, stream};
 use hyper_util::{
@@ -111,13 +111,18 @@ impl Owner {
             )?;
             return Ok(Self::Receiver(Receiver::new(settings.limits, sketcher)));
         };
-        Ok(Self::Server(Server::start(ServerSettings {
-            sample_name: settings.sample.clone(),
-            limits: settings.limits,
-            sketch_params: settings.params,
-            refresh_interval: profiling.interval,
-            profiler: profiling.load().await?,
-        })?))
+        let server = Server::builder()
+            .sample_name(&settings.sample)
+            .limits(settings.limits)
+            .sketch_params(settings.params)
+            .refresh_interval(profiling.interval);
+        let profiler = profiling.load().await?;
+        let server = match profiler {
+            Some(profiler) => server.profiler(profiler),
+            None => server,
+        };
+
+        Ok(Self::Server(server.start()?))
     }
 
     fn observations(&self) -> impl Stream<Item = Arc<Observation>> + use<> {
