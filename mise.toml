@@ -4,12 +4,19 @@ min_version = "2026.10.22"
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
-rust = { version = "1.101.0", profile = "minimal", components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"], mr_boxington = true }
-mr-boxington = "1.29.1"
-"cargo:bacon" = "3.24.0"
-"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.143"
+shellcheck = "0.11.0"
+shfmt = "3.15.0"
+rust = { version = "1.101.0", profile = "minimal", components = [
+  "clippy",
+  "rustfmt",
+  "rust-analyzer",
+  "rust-src",
+], mr_boxington = true }
+mr-boxington = "2.1.0"
 "github:bahdotsh/wrkflw" = "0.8.0"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
 "github:deterministic-machines/deslop-please" = "0.2.0"
+"cargo:bacon" = "3.24.0"
 
 [env]
 MBX_SCHEDULER_TESTS = "1"
@@ -18,85 +25,65 @@ RUSTDOCFLAGS = "-D warnings"
 [bootstrap.repos]
 ".agents/repos/sylph" = { url = "https://github.com/bluenote-1577/sylph.git" }
 
-[tasks.check]
-description = "Check conventions, formatting, lints, tests, documentation, and schema"
-run = [{ task = "sources" }, { task = "fmt-check" }, { task = "lint" }, { task = "lint-no-default-features" }, { task = "architecture" }, { task = "test" }, { task = "test-no-default-features" }, { task = "test-doc" }, { task = "doc-check" }, { task = "schema-check" }]
+# Keep single commands and dependencies here. Put multi-command scripts in .mise/tasks/.
+[tasks]
+check = { description = "Verify the workspace, schema and shell tasks", depends = [
+  "check:rust",
+  "check:shell",
+] }
+"check:shell" = { description = "Check Bash tasks", depends = ["lint:shell", "fmt:check:shell"] }
+
+build = { alias = "b", description = "Build the Rust workspace", run = "cargo build --locked --workspace" }
+test = { description = "Run Rust workspace tests and doctests", run = "cargo test --locked --workspace" }
+"check:fast" = { description = "Check Rust targets without linking", depends = "check:compile" }
+"check:compile" = { description = "Check every Rust workspace target without linking", run = "cargo check --locked --workspace --all-targets --all-features" }
+nextest = { description = "Run workspace tests with all features", run = "cargo nextest run --locked --workspace --all-features --no-tests=fail" }
+"doc:rust" = { description = "Check Rust documentation with all features", run = "cargo doc --locked --workspace --no-deps --all-features" }
+
+fmt = { description = "Format project files", depends = ["fmt:rust", "fmt:shell"] }
+"fmt:rust" = { description = "Format the Rust workspace", run = "cargo fmt --all" }
+"fmt:shell" = { description = "Format Bash tasks", run = "shfmt -i 2 -w .mise/tasks" }
+"fmt:check" = { description = "Check project formatting", depends = [
+  "fmt:check:rust",
+  "fmt:check:shell",
+] }
+"fmt:check:rust" = { description = "Check Rust workspace formatting", run = "cargo fmt --all -- --check" }
+"fmt:check:shell" = { description = "Check Bash formatting", run = "shfmt -i 2 -d .mise/tasks" }
+
+lint = { description = "Run Clippy and ShellCheck", depends = ["lint:rust", "lint:shell"] }
+"lint:rust" = { description = "Run Clippy across workspace targets", run = "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings" }
+"lint:shell" = { description = "Lint Bash tasks", run = "find .mise/tasks -type f -name '*.sh' -exec shellcheck {} +" }
+
+"mbx:tui" = { alias = "mt", description = "Inspect shared Rust build and scheduler activity", run = "mbx tui" }
+"bacon:check" = { alias = "bc", description = "Watch Rust compilation diagnostics", interactive = true, run = "bacon check" }
+"bacon:build" = { alias = "bb", description = "Rebuild Rust as sources change", interactive = true, run = "bacon build" }
+"bacon:nextest" = { alias = "bn", description = "Watch Rust tests in Nextest", interactive = true, run = "bacon nextest" }
 
 [tasks.sources]
-description = "Check module imports and locally untracked Rust sources in JJ workspaces"
-run = "cargo run --locked --example conventions -- sources"
+description = "Check Rust imports and locally untracked sources in JJ workspaces"
+run = "cargo run --locked --example conventions"
 
 [tasks.architecture]
-description = "Report new architectural findings without blocking on them"
-run = "cargo run --locked --example conventions -- architecture"
+description = "Check workspace architecture"
+run = "deslop-please --lang rust --all-features"
 
 [tasks.schema]
 description = "Regenerate the configuration schema"
 run = "cargo run --locked -- schema > axylph.schema.json"
 
-[tasks.schema-check]
-description = "Check that the configuration schema is up to date"
-run = "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; cargo run --locked -- schema > \"$tmp\" && cmp \"$tmp\" axylph.schema.json"
-
-[tasks.fmt-check]
-run = "cargo fmt --all -- --check"
-
-[tasks.fmt]
-run = "cargo fmt --all"
-
-[tasks.lint]
-run = "cargo clippy --locked --all-targets --all-features -- -D warnings"
-
-[tasks.test]
-run = "cargo nextest run --locked --all-features --no-tests=fail"
-
 [tasks.lint-no-default-features]
 description = "Lint without optional features"
-run = "cargo clippy --locked --all-targets --no-default-features -- -D warnings"
+run = "cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings"
 
 [tasks.test-no-default-features]
 description = "Test without optional features"
-run = "cargo nextest run --locked --no-default-features --no-tests=fail"
+run = "cargo nextest run --locked --workspace --no-default-features --no-tests=fail"
 
 [tasks.test-all]
-run = "cargo nextest run --locked --all-features --no-tests=fail --run-ignored all"
-
-[tasks.test-doc]
-description = "Test workspace library examples"
-run = "cargo test --doc --locked --workspace --all-features"
-
-[tasks.doc-check]
-run = "cargo doc --locked --all-features --no-deps"
-
-[tasks.check-compile]
-run = "cargo check --locked --all-targets --all-features"
-
-[tasks.build]
-alias = "b"
-run = "cargo build --locked"
+run = "cargo nextest run --locked --workspace --all-features --no-tests=fail --run-ignored all"
 
 [tasks.build-release]
 run = "cargo build --locked --release"
 
 [tasks.ci-validate]
-run = "wrkflw validate .github/workflows/ci.yml"
-
-[tasks."bacon:check"]
-alias = "bc"
-interactive = true
-run = "bacon check"
-
-[tasks."bacon:build"]
-alias = "bb"
-interactive = true
-run = "bacon build"
-
-[tasks."bacon:nextest"]
-alias = "bn"
-interactive = true
-run = "bacon nextest"
-
-[tasks."mbx:tui"]
-alias = "mt"
-interactive = true
-run = "mbx tui"
+run = "wrkflw validate --exit-code"

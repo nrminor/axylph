@@ -1,26 +1,16 @@
-//! Development-only checks behind `mise run check`.
-//! Only architecture findings are advisory, never analyzer failures.
+//! Check source imports and local JJ tracking before running the test matrix.
 
 use std::{
-    env, fs,
+    fs,
     path::Path,
     process::{Command, Stdio},
 };
 
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
-use serde::Deserialize;
 use syn::{
     Item, Stmt,
     visit::{self, Visit},
 };
-
-fn main() -> Result<()> {
-    match env::args().nth(1).as_deref() {
-        Some("sources") => sources(),
-        Some("architecture") => architecture(),
-        _ => Err(eyre!("use mise run check to run the project conventions")),
-    }
-}
 
 #[derive(Default)]
 struct LocalImports(Vec<usize>);
@@ -68,7 +58,7 @@ fn inspect_sources(path: &Path, tracked: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn sources() -> Result<()> {
+fn main() -> Result<()> {
     // CI's clean checkout can only see committed files. Locally, snapshot new
     // files before comparing the filesystem against what JJ would commit.
     let tracked = if Path::new(".jj").try_exists()? {
@@ -86,65 +76,11 @@ fn sources() -> Result<()> {
     inspect_sources(Path::new("crates"), tracked.as_deref())
 }
 
-#[derive(Deserialize)]
-struct Assessment {
-    ok: bool,
-    count: usize,
-    diagnostics: Vec<Finding>,
-}
-
-#[derive(Deserialize)]
-struct Finding {
-    file: Option<String>,
-    line: Option<usize>,
-    key: String,
-    lint: String,
-    message: String,
-}
-
-fn architecture() -> Result<()> {
-    let output = Command::new("deslop-please")
-        .args([
-            "--lang",
-            "rust",
-            "--all-features",
-            "--allow",
-            "checks/architecture.allow",
-            "--json",
-        ])
-        .stderr(Stdio::inherit())
-        .output()
-        .wrap_err("cannot start deslop-please; run mise install")?;
-    check_assessment(&output.stdout, output.status.code())
-}
-
-fn check_assessment(json: &[u8], exit: Option<i32>) -> Result<()> {
-    let report: Assessment =
-        serde_json::from_slice(json).wrap_err("missing or invalid deslop-please report")?;
-    ensure!(
-        report.count == report.diagnostics.len()
-            && report.ok == report.diagnostics.is_empty()
-            && exit == Some(i32::from(!report.ok)),
-        "incomplete or failed architecture analysis"
-    );
-    for finding in report.diagnostics {
-        let location = match (finding.file, finding.line) {
-            (Some(file), Some(line)) => format!("{file}:{line}"),
-            _ => finding.key,
-        };
-        eprintln!(
-            "advisory: {location} [{}] {}; review ownership and module dependencies",
-            finding.lint, finding.message
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{LocalImports, Visit, check_assessment, inspect_sources};
+    use super::{LocalImports, Visit, inspect_sources};
 
     #[test]
     fn only_block_imports_are_rejected() {
@@ -174,17 +110,5 @@ mod tests {
         let error = inspect_sources(path, Some("examples/conventions.rs.bak\0"))
             .expect_err("a similar tracked file must not hide an untracked source");
         assert!(error.to_string().contains("JJ snapshot"));
-    }
-
-    #[test]
-    fn findings_are_advisory_but_analyzer_failures_are_not() {
-        let clean = br#"{"ok":true,"count":0,"diagnostics":[]}"#;
-        let finding = br#"{"ok":false,"count":1,"diagnostics":[{"lint":"module-cycle","key":"a,b","file":null,"line":null,"message":"cycle"}]}"#;
-        check_assessment(clean, Some(0)).expect("a clean analyzer report must pass");
-        check_assessment(finding, Some(1)).expect("a valid locationless finding must be advisory");
-        assert!(check_assessment(clean, Some(1)).is_err());
-        assert!(check_assessment(finding, Some(2)).is_err());
-        assert!(check_assessment(b"", Some(0)).is_err());
-        assert!(check_assessment(br#"{"ok":false,"count":1,"diagnostics":[]}"#, Some(1)).is_err());
     }
 }

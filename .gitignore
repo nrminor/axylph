@@ -1,24 +1,21 @@
+# Deny by default; allow only files intended for version control.
 *
-
-# Repository files
 !/.gitignore
-!/Cargo.toml
-!/Cargo.lock
-!/README.md
-!/axylph.schema.json
-!/bacon.toml
-!/clippy.toml
 !/mise.toml
 !/mise.lock
+!/.mise/
+!/.mise/tasks/
+!/.mise/tasks/**/
+!/.mise/tasks/**/*.sh
+!/Cargo.toml
+!/Cargo.lock
 !/rust-toolchain.toml
 !/rustfmt.toml
-
-# CI
-!/.github/
-!/.github/workflows/
-!/.github/workflows/ci.yml
-!/checks/
-!/checks/architecture.allow
+!/clippy.toml
+!/bacon.toml
+!/axylph.schema.json
+!/README.md
+!/THIRD_PARTY_NOTICES.md
 
 !/crates/
 !/crates/*/
@@ -47,3 +44,7 @@
 !/crates/axylph/tests/fixtures/profile/default.json
 !/crates/axylph/tests/fixtures/profile/reference.syldb
 !/crates/axylph/tests/fixtures/profile/b.syldb
+
+!/.github/
+!/.github/workflows/
+!/.github/workflows/*.yml
