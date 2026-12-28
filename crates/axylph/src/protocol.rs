@@ -20,6 +20,15 @@ pub const INGESTION_ID_ACTION: &str = "axylph.ingestion-id";
 ///
 /// Serde represents this as a fixed array of 16 bytes. Discovery alone does not
 /// pin a client to an ingestion; use [`crate::Client::expect_ingestion`].
+///
+/// ```
+/// use axylph::{Client, IngestionId};
+///
+/// fn resume(client: Client, saved: &str) -> serde_json::Result<Client> {
+///     let expected: IngestionId = serde_json::from_str(saved)?;
+///     Ok(client.expect_ingestion(expected))
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IngestionId(pub(crate) [u8; 16]);
 

@@ -54,6 +54,13 @@ pub struct Limits {
 impl Limits {
     /// Set the maximum sequence, quality, and identifier bytes and read count.
     ///
+    /// ```
+    /// use axylph::{Error, Limits};
+    ///
+    /// let limits = Limits::new(4096, 0);
+    /// assert!(matches!(limits, Err(Error::InvalidLimits { batch_reads: 0, .. })));
+    /// ```
+    ///
     /// # Errors
     /// Returns an error for zero limits or limits above the prototype's
     /// supported maxima: 1 MiB of data and 16,384 reads per batch.
@@ -85,13 +92,38 @@ impl Default for Limits {
 /// The receiver emits a batch receipt after adding that batch to its sketch.
 /// Missing receipts do not imply rejection: cancellation can lose a receipt
 /// for accepted data. These counts do not make retries safe.
+///
+/// ```
+/// use axylph::Progress;
+///
+/// let receipt: Progress = serde_json::from_str(r#"{"reads":2,"bases":900,"complete":false}"#)?;
+/// assert_eq!((receipt.reads, receipt.bases), (2, 900));
+/// assert!(!receipt.complete);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Progress {
     /// Number of reads validated by the receiver.
+    ///
+    /// ```
+    /// let initial = axylph::Progress::default();
+    /// assert_eq!(initial.reads, 0);
+    /// ```
     pub reads: u64,
     /// Number of sequence bases validated by the receiver.
+    ///
+    /// ```
+    /// fn new_bases(previous: axylph::Progress, current: axylph::Progress) -> Option<u64> {
+    ///     current.bases.checked_sub(previous.bases)
+    /// }
+    /// ```
     pub bases: u64,
     /// True at request EOF. The client also checks its input before reporting it.
+    ///
+    /// ```
+    /// let initial = axylph::Progress::default();
+    /// assert!(!initial.complete);
+    /// ```
     pub complete: bool,
 }

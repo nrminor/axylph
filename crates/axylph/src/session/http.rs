@@ -1,14 +1,11 @@
-use core::{fmt::Display, num::NonZeroUsize, time::Duration};
+use core::{fmt::Display, num::NonZeroUsize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{StatusCode, header},
-    response::{
-        IntoResponse, Response, Sse,
-        sse::{Event, KeepAlive},
-    },
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
@@ -17,13 +14,9 @@ use sylph::{
     profile::{ProfileMode, ProfileOptions, ProfileRow, SequenceEstimate},
     types::AdjustStatus,
 };
-use tokio::{sync::watch, time::Instant};
 
 use super::worker::{Change, Control};
-use crate::{
-    Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId,
-    SessionState,
-};
+use crate::{Error, Observation, ProcessedCheckpoint, ProfileSnapshot, SessionId, SessionState};
 
 const NO_STORE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
 
@@ -57,14 +50,14 @@ async fn finish(
     match request {
         Ok(Json(request)) if request.is_empty() => match sample.control.finish().await {
             Ok(_) => Snapshot::new(&sample.name, &sample.control.current()).into_response(),
-            Err(error) => failure_response(&error),
+            Err(error) => reject::failure(&error),
         },
-        Ok(_) => rejection(
+        Ok(_) => reject::request(
             StatusCode::BAD_REQUEST,
             "invalid_finish_request",
             "expected an empty JSON object",
         ),
-        Err(error) => rejection(error.status(), "invalid_finish_request", &error.body_text()),
+        Err(error) => reject::request(error.status(), "invalid_finish_request", &error.body_text()),
     }
 }
 
@@ -118,14 +111,14 @@ async fn handoff(
     body: Result<Json<Selection>, JsonRejection>,
 ) -> Response {
     let Some(id) = SessionId::parse(&path.id) else {
-        return invalid_session();
+        return reject::invalid_session();
     };
     host.select(Some(id), body).await
 }
 
 async fn end(State(host): State<Arc<Sessions>>, Path(path): Path<SessionPath>) -> Response {
     let Some(id) = SessionId::parse(&path.id) else {
-        return invalid_session();
+        return reject::invalid_session();
     };
     host.change(Change::End(id)).await
 }
@@ -139,7 +132,7 @@ impl Sessions {
         let selection = match body {
             Ok(Json(selection)) => selection,
             Err(e) => {
-                return rejection(
+                return reject::request(
                     e.status(),
                     "invalid_request",
                     "expected a JSON object with one reference name",
@@ -147,7 +140,7 @@ impl Sessions {
             },
         };
         let Some(path) = self.references.get(&selection.reference) else {
-            return rejection(
+            return reject::request(
                 StatusCode::NOT_FOUND,
                 "unknown_reference",
                 "unknown reference name",
@@ -165,136 +158,176 @@ impl Sessions {
     async fn change(&self, change: Change) -> Response {
         match self.sample.control.change(change).await {
             Ok(obs) => Snapshot::new(&self.sample.name, &obs).into_response(),
-            Err(error) => failure_response(&error),
+            Err(error) => reject::failure(&error),
         }
     }
 }
 
-fn invalid_session() -> Response {
-    rejection(
-        StatusCode::BAD_REQUEST,
-        "invalid_session",
-        "invalid session identity",
-    )
-}
+mod reject {
+    use axum::{http::StatusCode, response::Response};
 
-fn rejection(status: StatusCode, code: &'static str, message: &str) -> Response {
-    Failure {
-        code,
-        message: message.to_owned(),
+    use super::Failure;
+    use crate::Error;
+
+    pub(super) fn invalid_session() -> Response {
+        request(
+            StatusCode::BAD_REQUEST,
+            "invalid_session",
+            "invalid session identity",
+        )
     }
-    .response(status)
-}
 
-fn failure_response(error: &Error) -> Response {
-    let status = match error {
-        Error::SessionClosed | Error::NoSession | Error::SessionConflict | Error::SessionBusy => {
-            StatusCode::CONFLICT
-        },
-        Error::Profile(_) => StatusCode::UNPROCESSABLE_ENTITY,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    Failure::from(error).response(status)
+    pub(super) fn request(status: StatusCode, code: &'static str, message: &str) -> Response {
+        Failure {
+            code,
+            message: message.to_owned(),
+        }
+        .response(status)
+    }
+
+    pub(super) fn failure(error: &Error) -> Response {
+        let status = match error {
+            Error::SessionClosed
+            | Error::NoSession
+            | Error::SessionConflict
+            | Error::SessionBusy => StatusCode::CONFLICT,
+            Error::Profile(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+
+        Failure::from(error).response(status)
+    }
 }
 
 async fn subscribe(State(sample): State<Arc<Sample>>) -> impl IntoResponse {
-    events(Arc::clone(&sample.name), sample.control.subscribe())
+    events::stream(Arc::clone(&sample.name), sample.control.subscribe())
 }
 
-fn events(
-    sample_name: Arc<str>,
-    mut updates: watch::Receiver<Arc<Observation>>,
-) -> impl IntoResponse {
-    let stream = async_stream::stream! {
-        let mut delivered: Option<DeliveredObservation> = None;
-        loop {
-            let observation = Arc::clone(&updates.borrow_and_update());
-            let checkpoint = observation.snapshot().map(|snapshot| snapshot.checkpoint());
-            let new_profile = delivered.as_ref().is_none_or(|last| {
-                last.session_id != observation.session_id() || last.profile != checkpoint
-            });
-            let urgent = new_profile
-                || delivered.as_ref().is_some_and(|last| last.metadata_changed(&observation));
-            let progress = delivered.as_ref().is_none_or(|last| last.processed != observation.processed());
-            let remaining = delivered.as_ref().map_or(Duration::ZERO, DeliveredObservation::remaining);
-            if urgent || (progress && remaining.is_zero()) {
+mod events {
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use axum::response::{
+        IntoResponse, Sse,
+        sse::{Event, KeepAlive},
+    };
+    use tokio::{sync::watch, time::Instant};
+
+    use super::{NO_STORE, Snapshot, Status};
+    use crate::{Error, Observation, ProcessedCheckpoint, RefreshFailure, SessionId, SessionState};
+
+    pub(super) fn stream(
+        sample_name: Arc<str>,
+        mut updates: watch::Receiver<Arc<Observation>>,
+    ) -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            let mut delivered: Option<DeliveredObservation> = None;
+
+            loop {
+                let observation = Arc::clone(&updates.borrow_and_update());
+                let checkpoint = observation.snapshot().map(|snapshot| snapshot.checkpoint());
+                let previous = delivered.as_ref();
+
+                let new_profile = previous.is_none_or(|last| {
+                    last.session_id != observation.session_id() || last.profile != checkpoint
+                });
+
+                let urgent = new_profile
+                    || previous.is_some_and(|last| last.metadata_changed(&observation));
+
+                let progress = previous.is_none_or(|last| last.processed != observation.processed());
+                let remaining = previous.map_or(Duration::ZERO, DeliveredObservation::remaining);
+                let due = urgent || (progress && remaining.is_zero());
+
+                if !due {
+                    drop(observation);
+
+                    // The watch slot is the only pending state. Re-read it at the deadline
+                    // or after a change, so urgent updates can bypass routine progress.
+                    tokio::select! {
+                        changed = updates.changed() => if changed.is_err() { break; },
+                        () = tokio::time::sleep(remaining), if progress => {}
+                    }
+
+                    continue;
+                }
+
                 let event = if new_profile {
-                    Event::default().event("snapshot").json_data(Snapshot::new(&sample_name, &observation))
+                    let snapshot = Snapshot::new(&sample_name, &observation);
+
+                    Event::default().event("snapshot").json_data(snapshot)
                 } else {
-                    Event::default().event("status").json_data(Status::new(&sample_name, &observation))
+                    let status = Status::new(&sample_name, &observation);
+
+                    Event::default().event("status").json_data(status)
                 };
+
                 let stopped = observation.state() == SessionState::Stopped;
                 delivered = Some(DeliveredObservation::new(&observation));
                 drop(observation);
                 yield event;
+
                 if stopped { break; }
-                continue;
             }
-            drop(observation);
-            // The watch slot is the only pending state. Re-read it at the deadline
-            // or after a change, so urgent updates can bypass routine progress.
-            tokio::select! {
-                changed = updates.changed() => if changed.is_err() { break; },
-                () = tokio::time::sleep(remaining), if progress => {}
+        };
+
+        (NO_STORE, Sse::new(stream).keep_alive(KeepAlive::default()))
+    }
+
+    // Retain metadata, not old scientific rows, across backpressure and progress waits.
+    struct DeliveredObservation {
+        session_id: Option<SessionId>,
+        processed: ProcessedCheckpoint,
+        profile: Option<ProcessedCheckpoint>,
+        state: SessionState,
+        ingestion_error: Option<Arc<Error>>,
+        refresh_error: Option<Arc<RefreshFailure>>,
+        finish: Option<Result<ProcessedCheckpoint, Arc<Error>>>,
+        sent_at: Instant,
+    }
+
+    impl DeliveredObservation {
+        fn new(observation: &Observation) -> Self {
+            let finish = observation.finish_outcome().map(|outcome| match outcome {
+                Ok(snapshot) => Ok(snapshot.checkpoint()),
+                Err(error) => Err(Arc::clone(error)),
+            });
+
+            Self {
+                session_id: observation.session_id(),
+                processed: observation.processed(),
+                profile: observation.snapshot().map(|snapshot| snapshot.checkpoint()),
+                state: observation.state(),
+                ingestion_error: observation.ingestion_error().cloned(),
+                refresh_error: observation.refresh_error().cloned(),
+                finish,
+                sent_at: Instant::now(),
             }
         }
-    };
-    (NO_STORE, Sse::new(stream).keep_alive(KeepAlive::default()))
-}
 
-// Retain metadata, not old scientific rows, across backpressure and progress waits.
-struct DeliveredObservation {
-    session_id: Option<SessionId>,
-    processed: ProcessedCheckpoint,
-    profile: Option<ProcessedCheckpoint>,
-    state: SessionState,
-    ingestion_error: Option<Arc<Error>>,
-    refresh_error: Option<Arc<RefreshFailure>>,
-    finish: Option<Result<ProcessedCheckpoint, Arc<Error>>>,
-    sent_at: Instant,
-}
-
-impl DeliveredObservation {
-    fn new(observation: &Observation) -> Self {
-        Self {
-            session_id: observation.session_id(),
-            processed: observation.processed(),
-            profile: observation.snapshot().map(|snapshot| snapshot.checkpoint()),
-            state: observation.state(),
-            ingestion_error: observation.ingestion_error().cloned(),
-            refresh_error: observation.refresh_error().cloned(),
-            finish: observation.finish_outcome().map(|outcome| {
-                outcome
-                    .as_ref()
-                    .map(|snapshot| snapshot.checkpoint())
-                    .map_err(Arc::clone)
-            }),
-            sent_at: Instant::now(),
-        }
-    }
-
-    fn metadata_changed(&self, observation: &Observation) -> bool {
-        self.state != observation.state()
-            || !same_failure(self.ingestion_error.as_ref(), observation.ingestion_error())
-            || !same_failure(self.refresh_error.as_ref(), observation.refresh_error())
-            || match (&self.finish, observation.finish_outcome()) {
-                (None, None) => false,
-                (Some(Ok(previous)), Some(Ok(current))) => *previous != current.checkpoint(),
-                (Some(Err(previous)), Some(Err(current))) => !Arc::ptr_eq(previous, current),
-                _ => true,
+        fn metadata_changed(&self, observation: &Observation) -> bool {
+            fn same_failure<T>(previous: Option<&Arc<T>>, current: Option<&Arc<T>>) -> bool {
+                match (previous, current) {
+                    (None, None) => true,
+                    (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
+                    _ => false,
+                }
             }
-    }
 
-    fn remaining(&self) -> Duration {
-        Duration::from_millis(250).saturating_sub(self.sent_at.elapsed())
-    }
-}
+            self.state != observation.state()
+                || !same_failure(self.ingestion_error.as_ref(), observation.ingestion_error())
+                || !same_failure(self.refresh_error.as_ref(), observation.refresh_error())
+                || match (&self.finish, observation.finish_outcome()) {
+                    (None, None) => false,
+                    (Some(Ok(previous)), Some(Ok(current))) => *previous != current.checkpoint(),
+                    (Some(Err(previous)), Some(Err(current))) => !Arc::ptr_eq(previous, current),
+                    _ => true,
+                }
+        }
 
-fn same_failure<T>(previous: Option<&Arc<T>>, current: Option<&Arc<T>>) -> bool {
-    match (previous, current) {
-        (None, None) => true,
-        (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
-        _ => false,
+        fn remaining(&self) -> Duration {
+            Duration::from_millis(250).saturating_sub(self.sent_at.elapsed())
+        }
     }
 }
 
@@ -612,7 +645,7 @@ mod tests {
     async fn progress_events_are_coalesced_until_the_next_250ms_deadline() {
         // A controlled source isolates stream cadence from profiling and networking.
         let (updates, receiver) = watch::channel(progress(0, 0));
-        let response = events(Arc::from("cadence"), receiver).into_response();
+        let response = events::stream(Arc::from("cadence"), receiver).into_response();
         let mut body = response.into_body().into_data_stream();
         let mut buffered = String::new();
         let started = time::Instant::now();
@@ -685,7 +718,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn stopping_bypasses_pending_progress_cadence_with_newest_counts() {
         let (updates, receiver) = watch::channel(progress(0, 0));
-        let response = events(Arc::from("cadence"), receiver).into_response();
+        let response = events::stream(Arc::from("cadence"), receiver).into_response();
         let mut body = response.into_body().into_data_stream();
         let mut buffered = String::new();
         let started = time::Instant::now();

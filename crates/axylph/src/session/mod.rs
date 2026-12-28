@@ -20,6 +20,28 @@ use worker::{Change, Control};
 
 /// Owner of one long-lived sample and at most one active profiling session.
 /// A handoff does not replace the receiver or reset duplicate history.
+///
+/// Accumulate a sample before choosing a reference:
+///
+/// ```
+/// use core::time::Duration;
+/// use axylph::{Limits, Server, ServerSettings};
+/// use sylph::read_sketch::SketchParams;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), std::sync::Arc<axylph::Error>> {
+/// let server = Server::start(ServerSettings {
+///     sample_name: "lake".into(),
+///     limits: Limits::default(),
+///     sketch_params: SketchParams::default(),
+///     refresh_interval: Duration::from_secs(1),
+///     profiler: None,
+/// })?;
+/// assert!(server.current().session_id().is_none());
+/// server.shutdown().await?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct Server {
     sample_name: Arc<str>,
     receiver: Receiver,
@@ -28,6 +50,16 @@ pub struct Server {
 
 impl Server {
     /// Start sample ingestion on the current Tokio runtime.
+    ///
+    /// ```no_run
+    /// # use axylph::{Error, ServerSettings};
+    /// # async fn run(settings: ServerSettings) -> Result<(), std::sync::Arc<Error>> {
+    /// let server = axylph::Server::start(settings)?;
+    /// assert_eq!(server.current().state(), axylph::SessionState::Open);
+    /// server.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     /// Rejects invalid settings, an incompatible profiler or a missing runtime.
@@ -42,23 +74,58 @@ impl Server {
     }
 
     /// A fixed Flight endpoint for every session on this sample.
+    ///
+    /// ```
+    /// # fn status(server: &axylph::Server) {
+    /// let status = server.receiver().ingestion_status();
+    /// println!("{} reads", status.processed.reads());
+    /// # }
+    /// ```
     #[must_use]
     pub fn receiver(&self) -> Receiver {
         self.receiver.clone()
     }
 
     /// Read the current view without requesting another calculation.
+    ///
+    /// ```
+    /// # fn show(server: &axylph::Server) {
+    /// let view = server.current();
+    /// if let Some(id) = view.session_id() {
+    ///     println!("active session: {id}");
+    /// }
+    /// # }
+    /// ```
     #[must_use]
     pub fn current(&self) -> Arc<Observation> {
         self.control.current()
     }
 
     /// Subscribe to coalesced, complete sample observations.
+    ///
+    /// ```no_run
+    /// use futures_util::StreamExt;
+    ///
+    /// # async fn monitor(server: &axylph::Server) {
+    /// let mut views = core::pin::pin!(server.observe());
+    /// while let Some(view) = views.next().await {
+    ///     println!("{:?}", view.state());
+    /// }
+    /// # }
+    /// ```
     pub fn observe(&self) -> impl Stream<Item = Arc<Observation>> + Send + use<> {
         observations(self.control.subscribe())
     }
 
     /// Serve Flight, observations and explicit finish without enabling remote changes.
+    ///
+    /// ```no_run
+    /// # use tokio::net::TcpListener;
+    /// # async fn serve(server: &axylph::Server, listener: TcpListener) -> std::io::Result<()> {
+    /// axum::serve(listener, server.router()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn router(&self) -> axum::Router {
         self.receiver().router().merge(http::router(
             Arc::clone(&self.sample_name),
@@ -77,6 +144,16 @@ impl Server {
     /// fails, the previous session stays active.
     /// After a disconnect or a conflict (409), check `GET /profile` before retrying:
     /// an accepted change can complete without the client.
+    ///
+    /// ```
+    /// use core::num::NonZeroUsize;
+    /// use std::collections::BTreeMap;
+    ///
+    /// # fn routes(server: &axylph::Server) {
+    /// let references = BTreeMap::from([("lake".into(), "data/lake.syldb".into())]);
+    /// let app = server.router_with_references(references, NonZeroUsize::MIN);
+    /// # }
+    /// ```
     pub fn router_with_references(
         &self,
         references: BTreeMap<String, PathBuf>,
@@ -92,6 +169,16 @@ impl Server {
 
     /// Begin profiling an idle sample and publish the first result.
     ///
+    /// ```no_run
+    /// # use axylph::{Error, Server};
+    /// # use sylph::profile::Profiler;
+    /// # async fn start(server: &Server, profiler: Profiler) -> Result<(), Error> {
+    /// let id = server.start_session(profiler).await?;
+    /// println!("started session {id}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     /// Rejects an existing session, closed sample, concurrent upload/change,
     /// or an incompatible or unsuccessful calculation.
@@ -102,6 +189,17 @@ impl Server {
     /// Explicitly retire `from` and start a distinct session on the same evidence.
     /// Only committed handoffs change the active session. Dropping the caller
     /// after admission does not cancel that operation.
+    ///
+    /// ```no_run
+    /// # use axylph::{Error, Server};
+    /// # use sylph::profile::Profiler;
+    /// # async fn switch(server: &Server, profiler: Profiler) -> Result<(), Error> {
+    /// let current = server.current().session_id().ok_or(axylph::Error::NoSession)?;
+    /// let next = server.handoff(current, profiler).await?;
+    /// assert_ne!(current, next);
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     /// Rejects a stale identity, closed sample, concurrent upload/change,
@@ -114,6 +212,15 @@ impl Server {
 
     /// Retire this session between uploads, without closing the sample.
     ///
+    /// ```no_run
+    /// # async fn retire(server: &axylph::Server) -> Result<(), axylph::Error> {
+    /// if let Some(id) = server.current().session_id() {
+    ///     server.end_session(id).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     /// Rejects a stale identity, a closed sample or a concurrent upload/change.
     pub async fn end_session(&self, id: SessionId) -> Result<(), Error> {
@@ -123,6 +230,14 @@ impl Server {
 
     /// Finish the current session and permanently close the sample to changes.
     ///
+    /// ```no_run
+    /// # async fn finish(server: &axylph::Server) -> Result<(), std::sync::Arc<axylph::Error>> {
+    /// let snapshot = server.finish().await?;
+    /// assert_eq!(snapshot.checkpoint(), server.current().processed());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     /// Without a session this fails without closing. Once accepted the result
     /// (including a calculation failure) is retained for repeated calls.
@@ -131,6 +246,14 @@ impl Server {
     }
 
     /// Close admission without initiating finish and wait for admitted work.
+    ///
+    /// ```no_run
+    /// # async fn stop(server: &axylph::Server) -> Result<(), std::sync::Arc<axylph::Error>> {
+    /// server.shutdown().await?;
+    /// assert_eq!(server.current().state(), axylph::SessionState::Stopped);
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     /// Reports worker failures.
@@ -181,11 +304,24 @@ pub struct Session {
 impl Session {
     /// Configure a fresh sample with sylph's defaults and one-second capture-start spacing.
     /// Supply a sample name and a profiler before starting.
+    ///
+    /// ```
+    /// let builder = axylph::Session::builder().c(20).k(31);
+    /// let sample = builder.sample_name("lake");
+    /// ```
     pub fn builder() -> SessionBuilder {
         SessionBuilder::default()
     }
 
     /// Obtain a Flight adapter sharing this session's accumulator and admission gate.
+    ///
+    /// ```
+    /// # fn guard(session: &axylph::Session, client: axylph::Client) -> Result<(), axylph::Error> {
+    /// let id = session.receiver().ingestion_id()?;
+    /// let guarded = client.expect_ingestion(id);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn receiver(&self) -> Receiver {
         self.server.receiver()
@@ -198,6 +334,14 @@ impl Session {
     /// Retaining this router does not retain the session owner: dropping the owner
     /// still requests shutdown. A client disconnect does not stop the session.
     /// Authentication, TLS, and cross-origin access belong to the host application.
+    ///
+    /// ```no_run
+    /// # use tokio::net::TcpListener;
+    /// # async fn serve(session: &axylph::Session, listener: TcpListener) -> std::io::Result<()> {
+    /// axum::serve(listener, session.router()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn router(&self) -> axum::Router {
         self.server.router()
     }
@@ -205,6 +349,17 @@ impl Session {
     /// Subscribe to current state and then coalesced changes until the worker stops.
     /// The owned stream does not keep the session owner alive. Slow observers may skip
     /// intermediate states; retaining old observations retains their shared profiles.
+    ///
+    /// ```no_run
+    /// use futures_util::StreamExt;
+    ///
+    /// # async fn monitor(session: &axylph::Session) {
+    /// let mut updates = core::pin::pin!(session.observe());
+    /// while let Some(view) = updates.next().await {
+    ///     println!("{} reads processed", view.processed().reads());
+    /// }
+    /// # }
+    /// ```
     pub fn observe(&self) -> impl Stream<Item = Arc<Observation>> + Send + use<> {
         self.server.observe()
     }
@@ -213,6 +368,15 @@ impl Session {
     /// Reuses an exact successful snapshot or performs one required terminal calculation.
     /// Repeated calls observe the same outcome, including failure; they do not retry.
     /// Cancelling the wait does not cancel an accepted finish request.
+    ///
+    /// ```no_run
+    /// # async fn finish(session: &axylph::Session) -> Result<(), std::sync::Arc<axylph::Error>> {
+    /// let first = session.finish().await?;
+    /// let again = session.finish().await?;
+    /// assert!(std::sync::Arc::ptr_eq(&first, &again));
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     /// Rejects finish after shutdown won admission closure. A failed calculation leaves
@@ -227,6 +391,15 @@ impl Session {
     /// Does not request finalization, but honors an already accepted finish request.
     /// Scientific finish failures remain available through [`Observation::finish_outcome`].
     ///
+    /// ```no_run
+    /// # async fn stop(session: &axylph::Session) -> Result<(), std::sync::Arc<axylph::Error>> {
+    /// session.shutdown().await?;
+    /// // Waiting again is safe and does not request a final profile.
+    /// session.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     /// Returns a shared task/state failure if the worker could not complete normally.
     pub async fn shutdown(&self) -> Result<(), Arc<Error>> {
@@ -236,6 +409,15 @@ impl Session {
 
 /// Configuration only: no session work starts until [`Self::start`].
 /// Whole-value and individual setters modify one configuration; later calls win.
+///
+/// ```
+/// use axylph::{Session, SessionBuilder};
+/// use sylph::read_sketch::SketchParams;
+///
+/// fn configured(params: SketchParams) -> SessionBuilder {
+///     Session::builder().sketch_params(params).c(20)
+/// }
+/// ```
 #[must_use]
 pub struct SessionBuilder {
     sample_name: Option<String>,
@@ -259,48 +441,116 @@ impl Default for SessionBuilder {
 
 impl SessionBuilder {
     /// Label the one sample accumulated by this session (required).
+    ///
+    /// ```
+    /// let sample = axylph::Session::builder().sample_name("lake");
+    /// assert!(matches!(sample.start(), Err(axylph::Error::MissingProfiler)));
+    /// ```
     pub fn sample_name(mut self, name: impl Into<String>) -> Self {
         self.sample_name = Some(name.into());
         self
     }
+
     /// Supply the session's fixed reference collection, scientific options and pool (required).
+    ///
+    /// ```
+    /// # use sylph::profile::Profiler;
+    /// # fn configure(profiler: Profiler) {
+    /// let sample = axylph::Session::builder().profiler(profiler);
+    /// assert!(matches!(sample.start(), Err(axylph::Error::MissingSampleName)));
+    /// # }
+    /// ```
     pub fn profiler(mut self, profiler: Profiler) -> Self {
         self.profiler = Some(profiler);
         self
     }
+
     /// Replace decoded per-batch limits (default [`Limits::default`]).
+    ///
+    /// ```
+    /// let limits = axylph::Limits::new(65_536, 128)?;
+    /// let sample = axylph::Session::builder().limits(limits);
+    /// # Ok::<(), axylph::Error>(())
+    /// ```
     pub const fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
+
     /// Replace all scientific sketch parameters.
+    ///
+    /// ```
+    /// let params = sylph::read_sketch::SketchParams::default();
+    /// let sample = axylph::Session::builder().sketch_params(params);
+    /// ```
     pub const fn sketch_params(mut self, params: SketchParams) -> Self {
         self.sketch_params = params;
         self
     }
+
     /// Override sampling factor (default 200); must not exceed the minimum reference c.
+    ///
+    /// ```
+    /// let sample = axylph::Session::builder().c(20);
+    /// ```
     pub const fn c(mut self, c: usize) -> Self {
         self.sketch_params.c = c;
         self
     }
+
     /// Override k-mer length (default 31); must match the reference k.
+    ///
+    /// ```
+    /// let sample = axylph::Session::builder().k(21);
+    /// ```
     pub const fn k(mut self, k: usize) -> Self {
         self.sketch_params.k = k;
         self
     }
+
     /// Override single-end duplicate policy (default exact).
+    ///
+    /// ```
+    /// use sylph::read_sketch::Deduplication;
+    ///
+    /// let sample = axylph::Session::builder().deduplication(Deduplication::Disabled);
+    /// ```
     pub const fn deduplication(mut self, policy: Deduplication) -> Self {
         self.sketch_params.deduplication = policy;
         self
     }
+
     /// Set minimum spacing between periodic input-capture starts (default one second).
     /// Long calculations can run back-to-back; this is not a completion cooldown
     /// or deadline. Idle input checks use the same interval. Finish bypasses this wait.
+    ///
+    /// ```
+    /// use core::time::Duration;
+    ///
+    /// let sample = axylph::Session::builder().refresh_interval(Duration::from_secs(5));
+    /// ```
     pub const fn refresh_interval(mut self, interval: Duration) -> Self {
         self.refresh_interval = interval;
         self
     }
+
     /// Validate the final configuration and start a fresh session.
+    ///
+    /// ```no_run
+    /// use axylph::Session;
+    ///
+    /// # use axylph::Error;
+    /// # use sylph::profile::Profiler;
+    /// # async fn run(profiler: Profiler) -> Result<(), std::sync::Arc<Error>> {
+    /// let session = Session::builder()
+    ///     .sample_name("lake")
+    ///     .profiler(profiler)
+    ///     .start()?;
+    /// session.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     ///
     /// # Errors
     /// Rejects a missing name or profiler, invalid or incompatible sketch

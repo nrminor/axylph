@@ -185,11 +185,10 @@ impl Analysis {
     fn calculate(&mut self, input: &ProfileCapture) -> Result<Arc<ProfileSnapshot>, ProfileError> {
         // Even a failed refresh waits for new evidence before trying again.
         self.attempted = input.checkpoint;
-        Ok(Arc::new(ProfileSnapshot::new(
-            self.id,
-            input.checkpoint,
-            self.profiler.profile(&input.sketch)?,
-        )))
+        let profile = self.profiler.profile(&input.sketch)?;
+        let snapshot = ProfileSnapshot::new(self.id, input.checkpoint, profile);
+
+        Ok(Arc::new(snapshot))
     }
 
     fn terminal(mut self, ingestion: &Ingestion) -> Result<Arc<ProfileSnapshot>, Error> {
@@ -221,6 +220,8 @@ impl Worker {
         }
 
         let (changes, incoming) = mpsc::channel(1);
+        let slot = Arc::new(Semaphore::new(1));
+
         let worker = runtime
             .spawn(self.run(incoming))
             .map_err(|error| Arc::new(Error::SessionTask(error)))
@@ -231,7 +232,7 @@ impl Worker {
         Ok(Control {
             ingestion,
             changes,
-            slot: Arc::new(Semaphore::new(1)),
+            slot,
             worker,
         })
     }
@@ -239,22 +240,27 @@ impl Worker {
     async fn run(self, incoming: mpsc::Receiver<Request>) -> Result<(), Arc<Error>> {
         let ingestion = Arc::clone(&self.ingestion);
         let result = self.drive(incoming).await.map_err(Arc::new);
+
         if result.is_err() {
             ingestion.close(CloseReason::Shutdown);
             ingestion.drain().await;
         }
-        let finishing = ingestion.close_reason() == Some(CloseReason::Finish);
+
         let failure = result
             .as_ref()
             .err()
             .filter(|e| !matches!(e.as_ref(), Error::Profile(_)))
             .cloned();
-        ingestion.update_observation(|obs| {
-            let finish = finishing.then(|| {
-                result.and_then(|outcome| outcome.ok_or_else(|| Arc::new(Error::NoSession)))
-            });
-            obs.stop(finish, failure.as_ref());
+
+        let finishing = ingestion.close_reason() == Some(CloseReason::Finish);
+        let finish = finishing.then(|| match result {
+            Ok(Some(snapshot)) => Ok(snapshot),
+            Ok(None) => Err(Arc::new(Error::NoSession)),
+            Err(error) => Err(error),
         });
+
+        ingestion.update_observation(|obs| obs.stop(finish, failure.as_ref()));
+
         failure.map_or(Ok(()), Err)
     }
 
@@ -342,17 +348,21 @@ impl Worker {
         let Some(active) = self.current.as_mut() else {
             return Ok(());
         };
+
         let Some(input) = self.ingestion.capture(Some(active.attempted))? else {
             return self.cadence.after_attempt(None);
         };
-        let checkpoint = input.checkpoint;
-        let result = active.calculate(&input);
-        self.cadence.after_attempt(Some(input.started_at))?;
-        self.ingestion.update_observation(|obs| {
-            obs.record_refresh(
-                result.map_err(|error| Arc::new(RefreshFailure::new(checkpoint, error))),
-            );
+
+        let result = active.calculate(&input).map_err(|error| {
+            let failure = RefreshFailure::new(input.checkpoint, error);
+
+            Arc::new(failure)
         });
+
+        self.cadence.after_attempt(Some(input.started_at))?;
+        self.ingestion
+            .update_observation(|obs| obs.record_refresh(result));
+
         Ok(())
     }
 }
