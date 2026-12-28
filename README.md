@@ -216,7 +216,7 @@ Further work on the roadmap, with scope and ordering still open:
 - **Expose richer profiling activity.** Let dashboards and library callers distinguish input receipt, in-progress profiling, and finished results.
 - **Recover sessions after a restart.** Explore preserving enough evidence and analysis state to resume interrupted runs safely.
 - **Manage memory for larger runs.** Measure reference and sample memory costs, then design useful budgets and admission controls.
-- **Strengthen the library and diagnostics.** Review internal API boundaries and naming, improve failure messages, and extend panic-prone unwrap checks to tests.
+- **Strengthen the library and diagnostics.** Review internal API boundaries and naming, and improve failure messages.
 
 These are planned directions rather than available features. Reference sketch generation may be explored alongside runtime reference management; its scope is still undecided.
 

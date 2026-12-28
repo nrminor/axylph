@@ -78,7 +78,9 @@ pub fn assert_wire_profile(profile: &Value, expected: &Prefix) {
                 -4,
             ),
         ] {
-            let pinned: f64 = expected[name].parse().unwrap();
+            let pinned: f64 = expected[name]
+                .parse()
+                .expect("the pinned profile value must be numeric");
             let tolerance = 0.5_f64.mul_add(10_f64.powi(exponent), 1e-12);
             assert!(
                 (actual - pinned).abs() <= tolerance,
@@ -87,9 +89,13 @@ pub fn assert_wire_profile(profile: &Value, expected: &Prefix) {
         }
         assert_eq!(
             wire_number(&row["median_coverage"]),
-            expected["Median_cov"].parse::<f64>().unwrap()
+            expected["Median_cov"]
+                .parse::<f64>()
+                .expect("the pinned median coverage must be numeric")
         );
-        let (contained, sampled) = expected["Containment_ind"].split_once('/').unwrap();
+        let (contained, sampled) = expected["Containment_ind"]
+            .split_once('/')
+            .expect("the pinned containment must be a contained/sampled pair");
         assert_eq!(
             row["containment"],
             json!({"contained": contained, "sampled": sampled})

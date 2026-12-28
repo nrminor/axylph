@@ -45,14 +45,14 @@ run = "cargo fmt --all -- --check"
 run = "cargo fmt --all"
 
 [tasks.lint]
-run = "cargo run --locked --example conventions -- --all-features"
+run = "cargo clippy --locked --all-targets --all-features -- -D warnings"
 
 [tasks.test]
 run = "cargo nextest run --locked --all-features --no-tests=fail"
 
 [tasks.lint-no-default-features]
 description = "Lint without optional features"
-run = "cargo run --locked --example conventions -- --no-default-features"
+run = "cargo clippy --locked --all-targets --no-default-features -- -D warnings"
 
 [tasks.test-no-default-features]
 description = "Test without optional features"

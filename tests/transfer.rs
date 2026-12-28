@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     io::{self, Cursor, Read, Write},
+    net::SocketAddr,
     panic::AssertUnwindSafe,
     sync::{Arc, mpsc},
     time::Duration,
@@ -19,12 +20,12 @@ use axylph::{Client, Error, IngestionStatus, Limits, ProcessedCheckpoint, Progre
 use flate2::{Compression, write::GzEncoder};
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::Deserialize;
-use sylph::read_sketch::{Deduplication, ReadSketcher, SketchError, SketchParams};
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use sylph::read_sketch::{Deduplication, ReadSketcher, SketchParams};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use tonic::{Code, transport::Endpoint};
 
-fn receiver(c: usize) -> Result<Receiver, SketchError> {
-    Ok(Receiver::new(
+fn receiver(c: usize) -> Receiver {
+    Receiver::new(
         Limits::default(),
         ReadSketcher::new(
             SketchParams {
@@ -34,8 +35,20 @@ fn receiver(c: usize) -> Result<Receiver, SketchError> {
             },
             "transfer".to_owned(),
             None,
-        )?,
-    ))
+        )
+        .expect("the test sketch parameters must be valid"),
+    )
+}
+
+async fn serve(app: Router) -> (SocketAddr, JoinHandle<io::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the test server on loopback");
+    let address = listener
+        .local_addr()
+        .expect("read the bound server address");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    (address, server)
 }
 
 struct GatedInput {
@@ -163,12 +176,7 @@ async fn closes_and_drains_processed_flight_input_without_waiting_for_producer_e
         consumed_suffix: false,
         dropped: Some(dropped),
     };
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind Flight listener");
-    let address = listener.local_addr().expect("read Flight listener address");
-    let router = receiver.clone().router();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let (address, server) = serve(receiver.clone().router()).await;
     let client = Client::new(format!("http://{address}"), limits);
     let (receipt, accepted) = oneshot::channel();
     let mut receipt = Some(receipt);
@@ -232,11 +240,8 @@ async fn closes_and_drains_processed_flight_input_without_waiting_for_producer_e
 
 #[tokio::test]
 async fn dropping_send_releases_admission_before_blocked_input_and_preserves_prefix() {
-    let receiver = receiver(1).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let app = receiver.clone().router();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let receiver = receiver(1);
+    let (address, server) = serve(receiver.clone().router()).await;
     // Supply 8 KiB of complete records so buffered parsing can acknowledge a
     // nonempty prefix before input stalls, without requiring an artificial EOF.
     let sequence: String = "CTATGTCAAGCGGAACTATCTGGCGCTCAATCTTGCTAATCAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -257,7 +262,8 @@ async fn dropping_send_releases_admission_before_blocked_input_and_preserves_pre
         consumed_suffix: false,
         dropped: Some(dropped),
     };
-    let client = Client::new(format!("http://{address}"), Limits::new(1024, 1).unwrap());
+    let limits = Limits::new(1024, 1).expect("one-read batches should be valid");
+    let client = Client::new(format!("http://{address}"), limits);
     let (receipt, accepted) = oneshot::channel();
     let mut receipt = Some(receipt);
     let mut upload = Box::pin(client.send(input, move |progress| {
@@ -310,7 +316,8 @@ async fn dropping_send_releases_admission_before_blocked_input_and_preserves_pre
     server.abort();
     let _ = server.await;
 
-    let (progress, prefix, admission) = exercise.unwrap();
+    let (progress, prefix, admission) =
+        exercise.expect("receive a prefix before cancelling the blocked upload");
     assert!(progress.reads > 0);
     assert!(
         !prefix.0.is_empty(),
@@ -319,11 +326,11 @@ async fn dropping_send_releases_admission_before_blocked_input_and_preserves_pre
     // Check source cleanup before asserting request cancellation.
     let consumed_suffix = dropped
         .expect("source was not dropped after release")
-        .unwrap();
+        .expect("the source must report whether it consumed the suffix");
     assert_eq!(
         admission
             .expect("cancelled upload kept admission while Read was blocked")
-            .unwrap(),
+            .expect("an empty upload should succeed after cancellation"),
         Progress {
             complete: true,
             ..Progress::default()
@@ -333,7 +340,9 @@ async fn dropping_send_releases_admission_before_blocked_input_and_preserves_pre
         !consumed_suffix,
         "cancelled parser consumed input beyond the in-flight Read"
     );
-    let after = after.unwrap().unwrap();
+    let after = after
+        .expect("inspection timed out after cancellation")
+        .expect("inspect the retained sketch");
     // Already-dispatched batches may finish; accepted markers must not vanish.
     for (marker, count) in prefix.0 {
         assert!(after.0.get(&marker).is_some_and(|&total| total >= count));
@@ -343,22 +352,22 @@ async fn dropping_send_releases_admission_before_blocked_input_and_preserves_pre
 
 #[tokio::test]
 async fn reports_validated_reads_from_plain_and_gzip_fastq() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, receiver(200).unwrap().router())
-            .await
-            .unwrap();
-    });
+    let (address, server) = serve(receiver(200).router()).await;
     let reads = b"@one\nACGT\n+\nIIII\n@two\nGGA\n+\n!!!\n";
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-    gzip.write_all(reads).unwrap();
-    for input in [reads.to_vec(), gzip.finish().unwrap()] {
+    gzip.write_all(reads).expect("compress the fixture reads");
+    for input in [
+        reads.to_vec(),
+        gzip.finish().expect("write the gzip trailer"),
+    ] {
         let mut updates = Vec::new();
-        let result = Client::new(format!("http://{address}"), Limits::new(1024, 1).unwrap())
-            .send(Cursor::new(input), |progress| updates.push(progress))
-            .await
-            .unwrap();
+        let result = Client::new(
+            format!("http://{address}"),
+            Limits::new(1024, 1).expect("one-read batches should be valid"),
+        )
+        .send(Cursor::new(input), |progress| updates.push(progress))
+        .await
+        .expect("send the complete FASTQ fixture");
         assert_eq!(
             updates,
             vec![
@@ -387,13 +396,7 @@ async fn reports_validated_reads_from_plain_and_gzip_fastq() {
 
 #[tokio::test]
 async fn rejects_non_nucleotide_data_at_the_flight_endpoint() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, receiver(200).unwrap().router())
-            .await
-            .unwrap();
-    });
+    let (address, server) = serve(receiver(200).router()).await;
     let schema = Arc::new(Schema::new_with_metadata(
         vec![
             Field::new("id", DataType::Binary, false),
@@ -410,18 +413,22 @@ async fn rejects_non_nucleotide_data_at_the_flight_endpoint() {
             Arc::new(BinaryArray::from_vec(vec![b"IIII"])),
         ],
     )
-    .unwrap();
+    .expect("the invalid sequence must still form a valid Arrow batch");
     let channel = Endpoint::from_shared(format!("http://{address}"))
-        .unwrap()
+        .expect("the loopback address must form a valid endpoint")
         .connect()
         .await
-        .unwrap();
+        .expect("connect to the Flight listener");
     let mut client = FlightClient::new(channel);
     let mut responses = client
         .do_put(FlightDataEncoderBuilder::new().build(stream::iter([Ok(batch)])))
         .await
-        .unwrap();
-    let error = responses.next().await.unwrap().unwrap_err();
+        .expect("open the response stream for the invalid batch");
+    let error = responses
+        .next()
+        .await
+        .expect("the server must respond to the invalid batch")
+        .expect_err("the server must reject non-nucleotide data");
     let status = tonic::Status::from(error);
     assert_eq!(status.code(), Code::InvalidArgument);
     server.abort();
@@ -430,19 +437,13 @@ async fn rejects_non_nucleotide_data_at_the_flight_endpoint() {
 
 #[tokio::test]
 async fn accepts_a_read_near_the_batch_byte_limit() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, receiver(200).unwrap().router())
-            .await
-            .unwrap();
-    });
+    let (address, server) = serve(receiver(200).router()).await;
     // 1 identifier byte + 524287 bases + 524287 qualities = 1048575 data bytes.
     let input = format!("@r\n{}\n+\n{}\n", "A".repeat(524_287), "I".repeat(524_287));
     let result = Client::new(format!("http://{address}"), Limits::default())
         .send(Cursor::new(input), |_| {})
         .await
-        .unwrap();
+        .expect("a read one byte below the batch limit must fit");
     assert_eq!(
         result,
         Progress {
@@ -463,23 +464,26 @@ async fn does_not_trust_an_early_completion_from_a_peer() {
         "/arrow.flight.protocol.FlightService/DoPut",
         post(|| async {
             let json = br#"{"reads":0,"bases":0,"complete":true}"#;
-            let mut protobuf = vec![10, u8::try_from(json.len()).unwrap()];
+            let mut protobuf = vec![
+                10,
+                u8::try_from(json.len()).expect("the short test receipt must fit in a byte"),
+            ];
             protobuf.extend_from_slice(json);
             let mut wire = vec![0];
-            wire.extend_from_slice(&u32::try_from(protobuf.len()).unwrap().to_be_bytes());
+            wire.extend_from_slice(
+                &u32::try_from(protobuf.len())
+                    .expect("the gRPC frame length must fit in 32 bits")
+                    .to_be_bytes(),
+            );
             wire.extend_from_slice(&protobuf);
             Response::builder()
                 .header("content-type", "application/grpc")
                 .header("grpc-status", "0")
                 .body(Body::from(wire))
-                .unwrap()
+                .expect("build the simulated early completion response")
         }),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (address, server) = serve(app).await;
     for input in [b"@one\nACGT\n+\nIIII\n".as_slice(), b"@broken\nACGT\n"] {
         let mut completed = false;
         let result = Client::new(format!("http://{address}"), Limits::default())
@@ -499,20 +503,17 @@ async fn does_not_trust_an_early_completion_from_a_peer() {
 
 #[tokio::test]
 async fn preserves_local_input_errors_through_flight() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, receiver(200).unwrap().router())
-            .await
-            .unwrap();
-    });
-    let client = Client::new(format!("http://{address}"), Limits::new(10, 1).unwrap());
+    let (address, server) = serve(receiver(200).router()).await;
+    let client = Client::new(
+        format!("http://{address}"),
+        Limits::new(10, 1).expect("a ten-byte batch limit should be valid"),
+    );
     let error = client
         .send(Cursor::new(b"@broken\nACGT\n"), |progress| {
             assert!(!progress.complete);
         })
         .await
-        .unwrap_err();
+        .expect_err("an incomplete FASTQ record must fail");
     assert!(matches!(error, Error::Fastq(_)), "{error:?}");
 
     let error = client
@@ -520,7 +521,7 @@ async fn preserves_local_input_errors_through_flight() {
             assert!(!progress.complete);
         })
         .await
-        .unwrap_err();
+        .expect_err("a twelve-byte record must exceed the ten-byte limit");
     assert!(
         matches!(
             error,

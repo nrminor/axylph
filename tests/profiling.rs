@@ -10,7 +10,7 @@ use std::{
     fmt::Write, io::Cursor, net::SocketAddr, panic::AssertUnwindSafe, path::Path, time::Duration,
 };
 
-use axylph::{Client, Limits, Session};
+use axylph::{Client, Limits, Session, SessionBuilder};
 use futures_util::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{
@@ -37,16 +37,15 @@ mod profile_oracle;
 
 use profile_oracle::{Fixture, Prefix, assert_wire_profile};
 
-#[tokio::test]
-async fn publishes_an_independently_verified_complete_read_prefix() {
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("fixtures/profile/default.json")).unwrap();
+fn profile_fixture() -> (SessionBuilder, String, Prefix) {
+    let fixture: Fixture = serde_json::from_str(include_str!("fixtures/profile/default.json"))
+        .expect("pinned profile fixture must deserialize");
     assert_eq!(fixture.revision, "1f7fcb53aa20b592d8b3b97f75d9971a60eb06e9");
     let expected = fixture
         .prefixes
-        .iter()
+        .into_iter()
         .find(|prefix| prefix.end == 23)
-        .unwrap();
+        .expect("independent fixture must contain the prefix-23 oracle");
     let mut input = String::new();
     for (i, read) in fixture.reads.iter().take(23).enumerate() {
         writeln!(
@@ -54,23 +53,33 @@ async fn publishes_an_independently_verified_complete_read_prefix() {
             "@read-{i}\n{read}\n+\n{}",
             "I".repeat(read.len())
         )
-        .unwrap();
+        .expect("FASTQ fixture formatting must succeed");
     }
     let database =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profile/reference.syldb");
-    let profiler = Profiler::open_syldb(database, ProfileOptions::default(), 1).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let session = Session::builder("synthetic-sample", profiler)
+    let profiler = Profiler::open_syldb(database, ProfileOptions::default(), 1)
+        .expect("pinned reference database must open");
+    let builder = Session::builder("synthetic-sample", profiler)
         .c(fixture.c)
         .k(fixture.k)
         .deduplication(if fixture.no_dedup {
             Deduplication::Disabled
         } else {
             Deduplication::Exact
-        })
+        });
+    (builder, input, expected)
+}
+
+#[tokio::test]
+async fn publishes_an_independently_verified_complete_read_prefix() {
+    let (builder, input, expected) = profile_fixture();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the profile server on loopback");
+    let address = listener.local_addr().expect("bound listener address");
+    let session = builder
         .start()
-        .unwrap();
+        .expect("the fixture and its reference must form a compatible session");
     let router = session.receiver().router();
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(async move {
@@ -86,10 +95,13 @@ async fn publishes_an_independently_verified_complete_read_prefix() {
         let receipt = Client::new(format!("http://{address}"), Limits::default())
             .send(Cursor::new(input.into_bytes()), |_| {})
             .await
-            .unwrap();
+            .expect("upload the 23 fixture reads");
         assert!(receipt.complete);
         loop {
-            let observation = observations.next().await.unwrap();
+            let observation = observations
+                .next()
+                .await
+                .expect("session ended before publishing the complete prefix");
             if observation
                 .snapshot()
                 .is_some_and(|snapshot| snapshot.checkpoint().reads() == 23)
@@ -107,60 +119,41 @@ async fn publishes_an_independently_verified_complete_read_prefix() {
         (drained, transport_result)
     })
     .await;
+    drop(session);
     if cleanup.is_err() {
         server.abort();
         let _ = timeout(Duration::from_secs(10), server).await;
     }
     let (drained, transport_result) = cleanup.expect("session and server must drain");
-    drained.unwrap();
-    transport_result.unwrap().unwrap();
+    drained.expect("drain the profiling worker");
+    transport_result
+        .expect("join the Flight server task")
+        .expect("shut down the Flight listener");
     let observation = match outcome {
-        Ok(result) => result.unwrap(),
+        Ok(result) => result.expect("publish a complete profile within 20 seconds"),
         Err(panic) => std::panic::resume_unwind(panic),
     };
 
-    let snapshot = observation.snapshot().unwrap();
+    let snapshot = observation
+        .snapshot()
+        .expect("the selected observation must contain a profile");
     // All 23 input records are 510 bases. These are processing totals, not marker counts.
     assert_eq!(snapshot.checkpoint().reads(), 23);
     assert_eq!(snapshot.checkpoint().bases(), 11_730);
     assert_eq!(observation.processed(), snapshot.checkpoint());
-    assert_profile(snapshot.profile(), expected);
+    assert_profile(snapshot.profile(), &expected);
 }
 
 #[tokio::test]
 async fn finish_returns_an_independent_terminal_profile_and_retains_finality_after_shutdown() {
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("fixtures/profile/default.json")).unwrap();
-    assert_eq!(fixture.revision, "1f7fcb53aa20b592d8b3b97f75d9971a60eb06e9");
-    let expected = fixture
-        .prefixes
-        .iter()
-        .find(|prefix| prefix.end == 23)
-        .unwrap();
-    let mut input = String::new();
-    for (i, read) in fixture.reads.iter().take(23).enumerate() {
-        writeln!(
-            &mut input,
-            "@read-{i}\n{read}\n+\n{}",
-            "I".repeat(read.len())
-        )
-        .unwrap();
-    }
-    let database =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profile/reference.syldb");
-    let profiler = Profiler::open_syldb(database, ProfileOptions::default(), 1).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let session = Session::builder("synthetic-sample", profiler)
-        .c(fixture.c)
-        .k(fixture.k)
-        .deduplication(if fixture.no_dedup {
-            Deduplication::Disabled
-        } else {
-            Deduplication::Exact
-        })
+    let (builder, input, expected) = profile_fixture();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the profile server on loopback");
+    let address = listener.local_addr().expect("bound listener address");
+    let session = builder
         .start()
-        .unwrap();
+        .expect("the fixture and its reference must form a compatible session");
     let router = session.receiver().router();
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(async move {
@@ -174,11 +167,17 @@ async fn finish_returns_an_independent_terminal_profile_and_retains_finality_aft
         let receipt = Client::new(format!("http://{address}"), Limits::default())
             .send(Cursor::new(input.into_bytes()), |_| {})
             .await
-            .unwrap();
+            .expect("upload the 23 fixture reads before finish");
         assert!(receipt.complete);
         // Do not wait for periodic publication: finish must provide the terminal result.
-        let snapshot = session.finish().await.unwrap();
-        let observation = Box::pin(session.observe()).next().await.unwrap();
+        let snapshot = session
+            .finish()
+            .await
+            .expect("finish must profile the terminal prefix");
+        let observation = Box::pin(session.observe())
+            .next()
+            .await
+            .expect("a new observer must receive the terminal observation");
         (snapshot, observation)
     }))
     .catch_unwind()
@@ -195,20 +194,23 @@ async fn finish_returns_an_independent_terminal_profile_and_retains_finality_aft
         let _ = timeout(Duration::from_secs(10), server).await;
     }
     let (drained, transport_result) = cleanup.expect("session and server must drain");
-    drained.unwrap();
-    transport_result.unwrap().unwrap();
+    drained.expect("drain the finished session");
+    transport_result
+        .expect("join the Flight server task")
+        .expect("shut down the Flight listener");
     let (snapshot, observation) = match outcome {
-        Ok(result) => result.unwrap(),
+        Ok(result) => result.expect("finish and observe the result within 20 seconds"),
         Err(panic) => std::panic::resume_unwind(panic),
     };
     assert_eq!(snapshot.checkpoint().reads(), 23);
     assert_eq!(snapshot.checkpoint().bases(), 11_730);
-    assert_profile(snapshot.profile(), expected);
+    assert_profile(snapshot.profile(), &expected);
 
     let after_shutdown = timeout(Duration::from_secs(10), Box::pin(session.observe()).next())
         .await
         .expect("a fresh observer must receive retained finality after shutdown")
-        .unwrap();
+        .expect("the terminal observation must survive shutdown");
+    drop(session);
     for observation in [&observation, &after_shutdown] {
         assert_eq!(observation.processed(), snapshot.checkpoint());
         let terminal = observation
@@ -218,7 +220,7 @@ async fn finish_returns_an_independent_terminal_profile_and_retains_finality_aft
             .expect("recorded finish must be successful");
         assert_eq!(terminal.checkpoint().reads(), 23);
         assert_eq!(terminal.checkpoint().bases(), 11_730);
-        assert_profile(terminal.profile(), expected);
+        assert_profile(terminal.profile(), &expected);
     }
 }
 
@@ -235,7 +237,7 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
                 row.genome_name == expected["Genome_file"]
                     && row.contig_name == expected["Contig_name"]
             })
-            .unwrap();
+            .expect("the profile must include each pinned genome and contig");
         for (name, actual, exponent) in [
             ("Adjusted_ANI", row.adjusted_ani.min(1.0) * 100.0, -2),
             ("Naive_ANI", row.naive_ani * 100.0, -2),
@@ -243,7 +245,9 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
             ("Mean_cov_geq1", row.mean_coverage, -3),
             ("Taxonomic_abundance", row.taxonomic_abundance_percent, -4),
         ] {
-            let pinned: f64 = expected[name].parse().unwrap();
+            let pinned: f64 = expected[name]
+                .parse()
+                .expect("the pinned profile value must be numeric");
             let tolerance = 0.5_f64.mul_add(10_f64.powi(exponent), 1e-12);
             assert!(
                 actual.is_finite() && (actual - pinned).abs() <= tolerance,
@@ -253,7 +257,9 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
         assert!(row.adjusted_ani.is_finite());
         assert_eq!(
             row.median_coverage,
-            expected["Median_cov"].parse::<f64>().unwrap()
+            expected["Median_cov"]
+                .parse::<f64>()
+                .expect("the pinned median coverage must be numeric")
         );
         assert_eq!(
             format!("{}/{}", row.containment.0, row.containment.1),
@@ -271,12 +277,16 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
             panic!("prefix-23 oracle has a numeric lambda");
         };
         assert_eq!(format!("{lambda:.3}"), expected["Eff_lambda"]);
-        let (ani_low, ani_high) = row.ani_interval.unwrap();
+        let (ani_low, ani_high) = row
+            .ani_interval
+            .expect("the fixture row must include an ANI interval");
         assert_eq!(
             format!("{:.2}-{:.2}", ani_low * 100.0, ani_high * 100.0),
             expected["ANI_5-95_percentile"]
         );
-        let (lambda_low, lambda_high) = row.lambda_interval.unwrap();
+        let (lambda_low, lambda_high) = row
+            .lambda_interval
+            .expect("the fixture row must include a lambda interval");
         assert_eq!(
             format!("{lambda_low:.2}-{lambda_high:.2}"),
             expected["Lambda_5-95_percentile"]
@@ -286,38 +296,14 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
 
 #[tokio::test]
 async fn events_publish_initial_state_then_an_independently_verified_profile() {
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("fixtures/profile/default.json")).unwrap();
-    assert_eq!(fixture.revision, "1f7fcb53aa20b592d8b3b97f75d9971a60eb06e9");
-    let expected = fixture
-        .prefixes
-        .iter()
-        .find(|prefix| prefix.end == 23)
-        .unwrap();
-    let mut input = String::new();
-    for (i, read) in fixture.reads.iter().take(23).enumerate() {
-        writeln!(
-            &mut input,
-            "@read-{i}\n{read}\n+\n{}",
-            "I".repeat(read.len())
-        )
-        .unwrap();
-    }
-    let database =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profile/reference.syldb");
-    let profiler = Profiler::open_syldb(database, ProfileOptions::default(), 1).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let session = Session::builder("synthetic-sample", profiler)
-        .c(fixture.c)
-        .k(fixture.k)
-        .deduplication(if fixture.no_dedup {
-            Deduplication::Disabled
-        } else {
-            Deduplication::Exact
-        })
+    let (builder, input, expected) = profile_fixture();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the profile server on loopback");
+    let address = listener.local_addr().expect("bound listener address");
+    let session = builder
         .start()
-        .unwrap();
+        .expect("the fixture and its reference must form a compatible session");
     let router = session.router();
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(async move {
@@ -329,16 +315,23 @@ async fn events_publish_initial_state_then_an_independently_verified_profile() {
     });
     let mut driver = None;
     let outcome = AssertUnwindSafe(timeout(Duration::from_secs(20), async {
-        let stream = TcpStream::connect(address).await.unwrap();
-        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+        let stream = TcpStream::connect(address)
+            .await
+            .expect("connect to the events listener");
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("negotiate HTTP for the event stream");
         driver = Some(tokio::spawn(connection));
         let request = Request::builder()
             .uri(format!("http://{address}/events"))
             .header("accept", "text/event-stream")
             .body(Empty::<Bytes>::new())
-            .unwrap();
-        let response = sender.send_request(request).await.unwrap();
-        assert_sse_journey(response, address, input, expected).await;
+            .expect("build the SSE subscription request");
+        let response = sender
+            .send_request(request)
+            .await
+            .expect("subscribe to profile events");
+        assert_sse_journey(response, address, input, &expected).await;
     }))
     .catch_unwind()
     .await;
@@ -349,7 +342,11 @@ async fn events_publish_initial_state_then_an_independently_verified_profile() {
                 Some(result)
             } else {
                 connection.abort();
-                Some(timeout(Duration::from_secs(2), connection).await.unwrap())
+                Some(
+                    timeout(Duration::from_secs(2), connection)
+                        .await
+                        .expect("the aborted SSE connection must stop within two seconds"),
+                )
             }
         } else {
             None
@@ -363,6 +360,7 @@ async fn events_publish_initial_state_then_an_independently_verified_profile() {
     }))
     .catch_unwind()
     .await;
+    drop(session);
     if !matches!(&cleanup, Ok(Ok(_))) {
         server.abort();
         if let Some(connection) = driver.as_mut() {
@@ -380,11 +378,13 @@ async fn events_publish_initial_state_then_an_independently_verified_profile() {
         Ok(result) => result.expect("SSE, session and server must drain"),
         Err(panic) => std::panic::resume_unwind(panic),
     };
-    drained.unwrap();
-    transport_result.unwrap().unwrap();
+    drained.expect("drain the profiling worker after closing SSE");
+    transport_result
+        .expect("join the SSE server task")
+        .expect("shut down the SSE listener");
     if let Some(result) = connection_result {
         match result {
-            Ok(result) => result.unwrap(),
+            Ok(result) => result.expect("close the SSE connection cleanly"),
             Err(error) => assert!(error.is_cancelled(), "HTTP driver panicked: {error}"),
         }
     }
@@ -392,39 +392,12 @@ async fn events_publish_initial_state_then_an_independently_verified_profile() {
 
 #[tokio::test]
 async fn http_finish_returns_and_retains_an_independently_verified_terminal_profile() {
-    let fixture: Fixture = serde_json::from_str(include_str!("fixtures/profile/default.json"))
-        .expect("pinned profile fixture must deserialize");
-    assert_eq!(fixture.revision, "1f7fcb53aa20b592d8b3b97f75d9971a60eb06e9");
-    let expected = fixture
-        .prefixes
-        .iter()
-        .find(|prefix| prefix.end == 23)
-        .expect("independent fixture must contain the prefix-23 oracle");
-    let mut input = String::new();
-    for (i, read) in fixture.reads.iter().take(23).enumerate() {
-        writeln!(
-            &mut input,
-            "@read-{i}\n{read}\n+\n{}",
-            "I".repeat(read.len())
-        )
-        .expect("FASTQ fixture formatting must succeed");
-    }
-    let database =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profile/reference.syldb");
-    let profiler = Profiler::open_syldb(database, ProfileOptions::default(), 1)
-        .expect("pinned reference database must open");
+    let (builder, input, expected) = profile_fixture();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("HTTP finish tracer must bind a loopback listener");
+        .expect("bind the profile server on loopback");
     let address = listener.local_addr().expect("bound listener address");
-    let session = Session::builder("synthetic-sample", profiler)
-        .c(fixture.c)
-        .k(fixture.k)
-        .deduplication(if fixture.no_dedup {
-            Deduplication::Disabled
-        } else {
-            Deduplication::Exact
-        })
+    let session = builder
         .refresh_interval(Duration::from_secs(3600))
         .start()
         .expect("fixture profiling session must start");
@@ -439,7 +412,7 @@ async fn http_finish_returns_and_retains_an_independently_verified_terminal_prof
     });
     let mut driver = None;
     let outcome = AssertUnwindSafe(timeout(Duration::from_secs(20), async {
-        assert_http_finish_journey(&mut driver, address, input, expected).await;
+        assert_http_finish_journey(&mut driver, address, input, &expected).await;
     }))
     .catch_unwind()
     .await;
@@ -466,6 +439,7 @@ async fn http_finish_returns_and_retains_an_independently_verified_terminal_prof
     }))
     .catch_unwind()
     .await;
+    drop(session);
     if !matches!(&cleanup, Ok(Ok(_))) {
         server.abort();
         if let Some(connection) = driver.as_mut() {
@@ -662,7 +636,7 @@ async fn assert_sse_journey(
     let receipt = Client::new(format!("http://{address}"), Limits::default())
         .send(Cursor::new(input.into_bytes()), |_| {})
         .await
-        .unwrap();
+        .expect("upload the fixture after receiving the initial snapshot");
     assert!(receipt.complete);
     for _ in 0..128 {
         let (name, snapshot) = events.next().await;
@@ -707,7 +681,7 @@ impl SseReader {
             if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
                 let bytes: Vec<_> = self.pending.drain(..=end).collect();
                 let line = std::str::from_utf8(&bytes)
-                    .unwrap()
+                    .expect("SSE lines must be UTF-8")
                     .trim_end_matches(['\r', '\n']);
                 if line.is_empty() {
                     if !data.is_empty() {
@@ -742,7 +716,7 @@ impl SseReader {
                     .frame()
                     .await
                     .expect("SSE ended before expected event")
-                    .unwrap();
+                    .expect("read the next SSE body frame");
                 if let Ok(bytes) = frame.into_data() {
                     self.pending.extend_from_slice(&bytes);
                     assert!(

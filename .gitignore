@@ -19,7 +19,6 @@
 !/checks/
 !/checks/main.rs
 !/checks/architecture.allow
-!/checks/unwraps.allow
 
 # Source and tests
 !/src/

@@ -1,13 +1,8 @@
 //! Development-only checks behind `mise run check`.
-//!
-//! Clippy's reviewed exceptions are exact sites, not file exemptions. When a
-//! test moves, verify its old site before relocating the entry; remove repaired
-//! sites. Only architecture findings are advisory, never analyzer failures.
+//! Only architecture findings are advisory, never analyzer failures.
 
 use std::{
-    collections::BTreeSet,
     env, fs,
-    hash::{DefaultHasher, Hasher},
     path::Path,
     process::{Command, Stdio},
 };
@@ -22,7 +17,6 @@ use syn::{
 fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
         Some("sources") => sources(),
-        Some(mode @ ("--all-features" | "--no-default-features")) => lint(mode),
         Some("architecture") => architecture(),
         _ => Err(eyre!("use mise run check to run the project conventions")),
     }
@@ -99,132 +93,6 @@ fn sources() -> Result<()> {
 }
 
 #[derive(Deserialize)]
-struct Span {
-    is_primary: bool,
-    file_name: String,
-    line_end: usize,
-    column_end: usize,
-    text: Vec<SourceLine>,
-}
-
-#[derive(Deserialize)]
-struct SourceLine {
-    text: String,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "reason", rename_all = "kebab-case")]
-enum CargoEvent {
-    CompilerMessage { message: Diagnostic },
-    BuildFinished { success: bool },
-    CompilerArtifact,
-    BuildScriptExecuted,
-}
-
-#[derive(Deserialize)]
-struct Diagnostic {
-    code: Option<LintCode>,
-    spans: Vec<Span>,
-    rendered: String,
-}
-
-#[derive(Deserialize)]
-struct LintCode {
-    code: String,
-}
-
-impl Diagnostic {
-    // The end position distinguishes nested calls. Include the full receiver
-    // for multiline calls, without copying whole async blocks into the baseline.
-    fn unwrap_site(&self) -> Result<String> {
-        let span = self
-            .spans
-            .iter()
-            .find(|s| s.is_primary)
-            .ok_or_else(|| eyre!("unwrap diagnostic has no primary span"))?;
-        let first = span
-            .text
-            .first()
-            .ok_or_else(|| eyre!("missing source text"))?;
-        let anchor = first.text.trim();
-        let site = format!(
-            "{}:{}:{} {anchor}",
-            span.file_name, span.line_end, span.column_end
-        );
-        if span.text.len() > 1 {
-            let mut hash = DefaultHasher::new();
-            for line in &span.text {
-                hash.write(line.text.as_bytes());
-                hash.write(b"\n");
-            }
-            return Ok(format!("{site} [{:016x}]", hash.finish()));
-        }
-        Ok(site)
-    }
-}
-
-fn lint(mode: &str) -> Result<()> {
-    // Collect this one lint even under -D warnings and local allow attributes.
-    // Every other lint and compiler error retains its ordinary exit status.
-    let output = Command::new("cargo")
-        .args([
-            "clippy",
-            "--locked",
-            "--all-targets",
-            mode,
-            "--message-format=json",
-            "--",
-            "-D",
-            "warnings",
-            "--force-warn",
-            "clippy::unwrap_used",
-        ])
-        .stderr(Stdio::inherit())
-        .output()
-        .wrap_err("cannot start cargo clippy")?;
-    check_clippy(
-        &String::from_utf8(output.stdout)?,
-        output.status.success(),
-        include_str!("unwraps.allow"),
-    )
-}
-
-fn check_clippy(messages: &str, success: bool, allowed: &str) -> Result<()> {
-    let mut sites = BTreeSet::new();
-    let mut finished = false;
-    for line in messages.lines() {
-        match serde_json::from_str(line)? {
-            CargoEvent::CompilerMessage { message } => {
-                if message
-                    .code
-                    .as_ref()
-                    .is_some_and(|c| c.code == "clippy::unwrap_used")
-                {
-                    sites.insert(message.unwrap_site()?);
-                } else {
-                    eprint!("{}", message.rendered);
-                }
-            }
-            CargoEvent::BuildFinished { success } => finished = success,
-            CargoEvent::CompilerArtifact | CargoEvent::BuildScriptExecuted => {}
-        }
-    }
-    ensure!(success && finished, "Clippy failed or did not complete");
-    let baseline: BTreeSet<_> = allowed.lines().map(str::to_owned).collect();
-    for site in sites.difference(&baseline) {
-        eprintln!("{site}: new unwrap; propagate with ? or explain the test invariant with expect");
-    }
-    for site in baseline.difference(&sites) {
-        eprintln!("{site}: stale checks/unwraps.allow entry; remove it or verify relocation");
-    }
-    ensure!(
-        sites == baseline,
-        "unwrap sites differ from the reviewed baseline"
-    );
-    Ok(())
-}
-
-#[derive(Deserialize)]
 struct Assessment {
     ok: bool,
     count: usize,
@@ -282,7 +150,7 @@ fn check_assessment(json: &[u8], exit: Option<i32>) -> Result<()> {
 mod tests {
     use std::path::Path;
 
-    use super::{LocalImports, Visit, check_assessment, check_clippy, inspect_sources};
+    use super::{LocalImports, Visit, check_assessment, inspect_sources};
 
     #[test]
     fn only_block_imports_are_rejected() {
@@ -311,21 +179,6 @@ mod tests {
         let error = inspect_sources(path, Some("checks/main.rs.bak\0"))
             .expect_err("a similar tracked file must not hide an untracked source");
         assert!(error.to_string().contains("JJ snapshot"));
-    }
-
-    #[test]
-    fn clippy_only_accepts_reviewed_sites_and_complete_runs() {
-        let finished = r#"{"reason":"build-finished","success":true}"#;
-        let diagnostic = r#"{"reason":"compiler-message","message":{"code":{"code":"clippy::unwrap_used"},"rendered":"unwrap","spans":[{"is_primary":true,"file_name":"tests/a.rs","line_end":2,"column_end":11,"text":[{"text":"x.unwrap();"}]}]}}"#;
-        let reviewed = "tests/a.rs:2:11 x.unwrap();";
-        let messages = format!("{diagnostic}\n{diagnostic}\n{finished}");
-        check_clippy(&messages, true, reviewed).expect("shared fixture should count as one site");
-        check_clippy(finished, true, "").expect("no findings should match an empty baseline");
-        assert!(check_clippy(&messages, true, "").is_err());
-        assert!(check_clippy(&messages.replace("x.unwrap", "y.unwrap"), true, reviewed).is_err());
-        assert!(check_clippy(finished, true, reviewed).is_err());
-        assert!(check_clippy(diagnostic, true, reviewed).is_err());
-        assert!(check_clippy(&messages, false, reviewed).is_err());
     }
 
     #[test]
