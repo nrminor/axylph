@@ -423,6 +423,21 @@ async fn real_acceptance_without_any_visible_receipt_stays_paused() -> Result<()
             && active["active"]["count"] == 0
             && active["active"]["last"].is_null()
     );
+    let addr = &c.run.settings.control_address;
+    let (code, page) = http(addr, TOKEN, "/status?attempts=true", None).await?;
+    ensure!(
+        code == 200 && page["attempts"][0]["id"] == id && page["attempts"][0]["state"] == "Active"
+    );
+    let (code, older) = http(
+        addr,
+        TOKEN,
+        &format!("/status?attempts=true&before={id}"),
+        None,
+    )
+    .await?;
+    ensure!(code == 200 && older["attempts"] == json!([]));
+    let (code, receipts) = http(addr, TOKEN, &format!("/status?attempt={id}"), None).await?;
+    ensure!(code == 200 && receipts["receipts"] == json!([]));
     release.notify_one();
 
     let pause = c.until(|v| v["pause"]["id"].is_string()).await?;
@@ -635,8 +650,30 @@ async fn a_scan_keeps_every_changed_observation_across_skip_and_restart() -> Res
     let task = tokio::spawn(reopened.run());
     let status = c.until(|v| v["pause"]["id"].is_string()).await?;
     ensure!(status["pause"] == first["pause"]);
+    let (code, history) = http(
+        &c.run.settings.control_address,
+        TOKEN,
+        "/status?pauses=true",
+        None,
+    )
+    .await?;
+    ensure!(code == 200 && status.get("pauses").is_none());
+    let pauses = history["pauses"]
+        .as_array()
+        .ok_or_else(|| eyre!("missing pauses"))?;
+    ensure!(pauses.len() == 2 && pauses[1] == status["pause"]);
+    for pause in pauses {
+        ensure!(pause["reason"] == "ChangedSincePriorObservation" && pause["observed"].is_object());
+        for field in ["attempt", "count", "last", "receipts", "failure"] {
+            ensure!(pause.get(field).is_none());
+        }
+    }
+    let mut premature = status.clone();
+    let later = &pauses[0];
+    premature["pause"] = later.clone();
+    ensure!(c.decide(&premature, "skip").await? == 409);
     ensure!(c.decide(&first, "skip").await? == 204);
-    let second = c.until(|v| v["pause"]["path"] == json!(b)).await?;
+    let second = c.until(|v| v["pause"] == *later).await?;
     ensure!(c.decide(&second, "stop").await? == 204);
     ensure!(task.await??.unresolved == 2 && c.receiver.ingestion_status().processed.reads() == 2);
     ensure!(c.open().await?.status().stopped);
@@ -684,6 +721,27 @@ async fn paused_storage_failure_keeps_only_the_last_confirmed_summary() -> Resul
     let id = pause["pause"]["id"]
         .as_str()
         .ok_or_else(|| eyre!("no pause ID"))?;
+    let (code, page) = http(address, TOKEN, &format!("/status?pause={id}"), None).await?;
+    ensure!(code == 200 && page["run"] == pause["run"] && page["pause"] == pause["pause"]);
+    let (code, page) = http(address, TOKEN, "/status?attempt=2&offset=1", None).await?;
+    ensure!(code == 200 && page["run"] == pause["run"] && page["offset"] == 1);
+    ensure!(page["receipts"] == json!([{"reads":1, "bases":4, "complete":true}]));
+    for query in [
+        "before=2",
+        "pauses=true&attempt=2",
+        "attempts=true&before=1",
+        "attempt=0",
+        "attempt=2&offset=-1",
+        "pauses=true&before=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        ensure!(
+            http(address, TOKEN, &format!("/status?{query}"), None)
+                .await?
+                .0
+                == 400,
+            "{query}"
+        );
+    }
     let path = format!("/pauses/{id}/decision");
     let oversized = json!({"run":"a".repeat(1024),"action":"skip"});
     ensure!(http(address, TOKEN, &path, Some(oversized)).await?.0 == 413);
@@ -697,6 +755,7 @@ async fn paused_storage_failure_keeps_only_the_last_confirmed_summary() -> Resul
     let blocked = c.until(|v| v["blocked"].is_string()).await?;
     ensure!(blocked["pause"] == pause["pause"] && blocked["stopped"] == false);
     ensure!(c.decide(&pause, "skip").await? == 503);
+    ensure!(http(address, TOKEN, "/status?attempts=true", None).await?.0 == 503);
     ensure!(fs::read(&journal)? == original);
 
     task.abort();

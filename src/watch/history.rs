@@ -1,8 +1,8 @@
 //! Rebuild delivery state from durable rows; keep operator actions independent of delivery.
 use super::{
-    FastqWatcher, UploadAttempt, UploadAttemptId, UploadFailure, UploadPause, UploadPauseCause,
-    UploadPauseId, UploadRecoveryAction, WatchError,
-    index::HistoryIndex,
+    AttemptState, FastqWatcher, UploadAttempt, UploadAttemptId, UploadFailure, UploadPause,
+    UploadPauseCause, UploadPauseId, UploadRecoveryAction, WatchError,
+    index::{HistoryIndex, SUMMARIES},
     invalid,
     journal::Position,
     record::{ChangedFile, Observation, Record, RecordedUpload, UploadOutcome},
@@ -276,6 +276,15 @@ impl FastqWatcher {
         self.inspect(|index| index.recent(seq))
     }
 
+    fn receipt_count(&self, id: UploadAttemptId) -> io::Result<Option<u64>> {
+        if let Some(upload) = &self.active
+            && upload.attempt == id
+        {
+            return Ok(Some(upload.count));
+        }
+        self.inspect(|index| index.receipt_count(id))
+    }
+
     /// List up to eight attempts newest first. Start with `None`, then pass
     /// the last ID as an exclusive cursor until the page is empty.
     ///
@@ -283,14 +292,21 @@ impl FastqWatcher {
     /// Fails on unknown cursors or an unreadable index.
     pub fn attempts(&self, before: Option<UploadAttemptId>) -> io::Result<Vec<UploadAttempt>> {
         if let Some(id) = before
-            && self.inspect(|index| index.receipt_count(id))?.is_none()
+            && self.receipt_count(id)?.is_none()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unknown attempt cursor",
             ));
         }
-        self.inspect(|index| index.attempts(before.map_or(i64::MAX, |id| id.0)))
+        let mut page = self.inspect(|index| index.attempts(before.map_or(i64::MAX, |id| id.0)))?;
+        if before.is_none()
+            && let Some(active) = &self.active
+        {
+            page.insert(0, UploadAttempt::from_upload(active, AttemptState::Active));
+            page.truncate(SUMMARIES);
+        }
+        Ok(page)
     }
 
     /// Read up to 64 receipts from a zero-based receipt offset.
@@ -300,11 +316,9 @@ impl FastqWatcher {
     /// # Errors
     /// Fails on missing bookmarks or unreadable history.
     pub fn receipts(&self, id: UploadAttemptId, offset: u64) -> io::Result<Option<Vec<Progress>>> {
-        self.inspect(|index| {
-            let Some(count) = index.receipt_count(id)? else {
-                return Ok(None);
-            };
-            index.receipts(&self.journal, id, count, offset).map(Some)
-        })
+        let Some(count) = self.receipt_count(id)? else {
+            return Ok(None);
+        };
+        self.inspect(|index| index.receipts(&self.journal, id, count, offset).map(Some))
     }
 }

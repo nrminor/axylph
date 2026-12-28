@@ -16,7 +16,7 @@ pub(super) struct HistoryIndex {
 
 const BOOKMARK_INTERVAL: u64 = 64;
 const RECEIPTS: u64 = 64;
-const SUMMARIES: i64 = 8;
+pub(super) const SUMMARIES: usize = 8;
 
 impl HistoryIndex {
     pub(super) fn new() -> io::Result<Self> {
@@ -220,7 +220,8 @@ impl HistoryIndex {
 
     fn page<T: DeserializeOwned>(&self, query: &str, before: i64) -> io::Result<Vec<T>> {
         let mut stmt = self.db.prepare_cached(query).map_err(io::Error::other)?;
-        let mut rows = stmt.query([before, SUMMARIES]).map_err(io::Error::other)?;
+        let limit = i64::try_from(SUMMARIES).map_err(io::Error::other)?;
+        let mut rows = stmt.query([before, limit]).map_err(io::Error::other)?;
         let mut page = Vec::new();
         while let Some(row) = rows.next().map_err(io::Error::other)? {
             let bytes = row

@@ -26,7 +26,9 @@ impl FastqWatcher {
     ///
     /// While running, the configured loopback socket accepts requests with
     /// `Authorization: Bearer <token>`. `GET /status` reports the run ID, current
-    /// pause, pending and active work, totals and any storage block.
+    /// pause, pending and active work, totals and any storage block. For bounded
+    /// history, use `?pauses=true`, `?attempts=true` (optional exclusive `before`),
+    /// `?pause=<id>` or `?attempt=<id>&offset=0` (offset counts receipts).
     ///
     /// Resolve the current pause with `POST /pauses/{id}/decision` and JSON
     /// `{"run":"<run-id>","action":"skip"}` or action `"stop"`. Skip retains
@@ -38,7 +40,7 @@ impl FastqWatcher {
     /// # Errors
     /// Returns receiver verification, control, scan or storage failures.
     /// While paused, a storage failure leaves the summary available but blocks
-    /// decisions. Interrupt and reopen after resolving it.
+    /// indexed queries and decisions. Interrupt and reopen after resolving it.
     pub async fn run(mut self) -> Result<WatchStatus, WatchError> {
         if self.status.stopped {
             return Ok(self.status);
