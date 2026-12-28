@@ -1,8 +1,7 @@
+use core::{panic::AssertUnwindSafe, time::Duration};
 use std::{
     io::{self, Cursor, Read},
-    panic::AssertUnwindSafe,
     sync::mpsc,
-    time::Duration,
 };
 
 use futures_util::{FutureExt, Stream, StreamExt};
@@ -90,10 +89,10 @@ where
                 event = upload.next() => {
                     let event = event.expect("upload must yield a receipt")
                         .expect("receipt must be valid");
-                    let UploadEvent::Receipt(progress) = event else {
-                        panic!("expected a noncomplete receipt, got {event:?}");
-                    };
-                    assert!(!progress.complete && progress.reads > 0);
+                    assert!(
+                        matches!(event, UploadEvent::Receipt(progress) if !progress.complete && progress.reads > 0),
+                        "expected a noncomplete receipt reporting reads, got {event:?}"
+                    );
                     saw_receipt = true;
                 }
             }

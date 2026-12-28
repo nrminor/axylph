@@ -2,7 +2,7 @@
 use super::{
     AttemptState, FastqWatcher, UploadAttempt, UploadAttemptId, UploadFailure, UploadPause,
     UploadPauseCause, UploadPauseId, UploadRecoveryAction, WatchError,
-    index::{HistoryIndex, SUMMARIES},
+    index::{BOOKMARK_INTERVAL, HistoryIndex, SUMMARIES},
     invalid,
     journal::Position,
     record::{ChangedFile, Observation, Record, RecordedUpload, UploadOutcome},
@@ -14,6 +14,8 @@ use std::{
     io::{self, BufReader},
 };
 use tokio::task::spawn_blocking;
+
+const RECEIPTS_PER_PAGE: u64 = 64;
 
 impl FastqWatcher {
     pub(super) fn recover(&mut self, mut reader: BufReader<File>) -> Result<(), WatchError> {
@@ -319,6 +321,14 @@ impl FastqWatcher {
         let Some(count) = self.receipt_count(id)? else {
             return Ok(None);
         };
-        self.inspect(|index| index.receipts(&self.journal, id, count, offset).map(Some))
+        self.inspect(|index| {
+            if offset >= count {
+                return Ok(Some(Vec::new()));
+            }
+            let position = index.receipt_bookmark(id, offset)?;
+            let skip = offset % BOOKMARK_INTERVAL;
+            let limit = count.saturating_sub(offset).min(RECEIPTS_PER_PAGE);
+            self.journal.receipts(position, skip, limit).map(Some)
+        })
     }
 }

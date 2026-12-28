@@ -2,10 +2,9 @@
 use super::{
     AttemptState, FileStamp, UploadAttempt, UploadAttemptId, UploadPause, UploadPauseId,
     UploadRecoveryAction, invalid,
-    journal::{Journal, Position},
+    journal::Position,
     record::{Observation, RecordedUpload, UploadOutcome},
 };
-use crate::Progress;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{io, os::unix::ffi::OsStrExt};
@@ -14,8 +13,7 @@ pub(super) struct HistoryIndex {
     db: Connection,
 }
 
-const BOOKMARK_INTERVAL: u64 = 64;
-const RECEIPTS: u64 = 64;
+pub(super) const BOOKMARK_INTERVAL: u64 = 64;
 pub(super) const SUMMARIES: usize = 8;
 
 impl HistoryIndex {
@@ -170,16 +168,11 @@ impl HistoryIndex {
         Ok(())
     }
 
-    pub(super) fn receipts(
+    pub(super) fn receipt_bookmark(
         &self,
-        journal: &Journal,
         attempt: UploadAttemptId,
-        count: u64,
         offset: u64,
-    ) -> io::Result<Vec<Progress>> {
-        if offset >= count {
-            return Ok(Vec::new());
-        }
+    ) -> io::Result<Position> {
         let page = i64::try_from(offset / BOOKMARK_INTERVAL).map_err(io::Error::other)?;
         let pos: Vec<u8> = self
             .db
@@ -189,8 +182,7 @@ impl HistoryIndex {
                 |r| r.get(0),
             )
             .map_err(io::Error::other)?;
-        let n = count.saturating_sub(offset).min(RECEIPTS);
-        journal.receipts(serde_json::from_slice(&pos)?, offset % BOOKMARK_INTERVAL, n)
+        Ok(serde_json::from_slice(&pos)?)
     }
 
     pub(super) fn sequence(&self, id: UploadPauseId) -> io::Result<Option<i64>> {

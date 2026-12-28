@@ -8,6 +8,7 @@ mod record;
 mod run;
 
 use crate::{Client, IngestionId, Limits};
+use core::{cell::OnceCell, net::SocketAddr, time::Duration};
 use index::HistoryIndex;
 use journal::Journal;
 pub use record::{
@@ -17,14 +18,11 @@ pub use record::{
 use record::{Observation, RecordedUpload, UploadOutcome};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::OnceCell,
     collections::{BTreeMap, VecDeque},
     fs::{self, File},
     io::{self, Read},
-    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    time::Duration,
 };
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
@@ -101,7 +99,7 @@ mod unix_path {
         }
         let bytes = match UnixPath::deserialize(d)? {
             UnixPath::Text(text) => text.into_bytes(),
-            UnixPath::Bytes(bytes) if std::str::from_utf8(&bytes).is_err() => bytes,
+            UnixPath::Bytes(bytes) if core::str::from_utf8(&bytes).is_err() => bytes,
             UnixPath::Bytes(_) => {
                 return Err(serde::de::Error::custom(
                     "expected a string for a UTF-8 path",

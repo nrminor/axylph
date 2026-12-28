@@ -44,7 +44,10 @@ impl Header {
     }
 }
 
-// Keep the Unix descriptor operation independent of journal deserialization.
+#[expect(
+    unsafe_code,
+    reason = "std lacks descriptor-relative open with O_NOFOLLOW"
+)]
 fn open_beneath(mut file: File, relative: &Path) -> io::Result<Option<File>> {
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
@@ -56,7 +59,8 @@ fn open_beneath(mut file: File, relative: &Path) -> io::Result<Option<File>> {
         if components.peek().is_some() {
             flags |= libc::O_DIRECTORY;
         }
-        // SAFETY: live directory fd, NUL-terminated component, no O_CREAT.
+        // SAFETY: file and the NUL-terminated name stay live for the call.
+        // No flag requests creation, so openat needs no mode argument.
         let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             let error = io::Error::last_os_error();
@@ -68,7 +72,8 @@ fn open_beneath(mut file: File, relative: &Path) -> io::Result<Option<File>> {
             }
             return Err(error);
         }
-        // SAFETY: openat returned a fresh descriptor, transferred exactly once.
+        // SAFETY: successful openat returned a fresh, owned descriptor.
+        // Transfer it once, before the previous directory handle is dropped.
         file = unsafe { File::from_raw_fd(fd) };
     }
     Ok(file.metadata()?.is_file().then_some(file))

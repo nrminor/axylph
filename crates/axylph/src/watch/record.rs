@@ -1,14 +1,13 @@
 //! Stable observations, upload outcomes and operator decisions shared by recording and replay.
 use super::{UploadPauseId, WatchSettings, invalid, random_id, unix_path};
 use crate::Progress;
+use core::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
     fs::Metadata,
     io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
-    str::FromStr,
 };
 
 /// Metadata observed together on a local Unix file, not a content fingerprint.

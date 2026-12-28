@@ -7,8 +7,9 @@ use super::{
     record::{Record, UploadFailure, UploadOutcome},
 };
 use crate::{Client, Error, Progress, client::UploadEvent};
+use core::{future::IntoFuture, mem, pin::pin, time::Duration};
 use futures_util::StreamExt;
-use std::{fs::File, future::IntoFuture, io, pin::pin, time::Duration};
+use std::{fs::File, io};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -52,7 +53,7 @@ impl FastqWatcher {
             .await
             .map_err(WatchError::Control)?;
         let (tx, rx) = mpsc::channel(8);
-        let router = control::router(std::mem::take(&mut self.authorization), tx);
+        let router = control::router(mem::take(&mut self.authorization), tx);
         let (shutdown, done) = oneshot::channel::<()>();
         let mut server = pin!(
             axum::serve(listener, router)

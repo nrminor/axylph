@@ -30,6 +30,7 @@ as_conversions = "deny"
 
 [workspace.lints.rust]
 missing_docs = "deny"
+unsafe_code = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [profile.dev]
