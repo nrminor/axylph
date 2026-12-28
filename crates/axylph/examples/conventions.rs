@@ -83,13 +83,7 @@ fn sources() -> Result<()> {
         eprintln!("No .jj workspace: checking Rust syntax only, not local tracking");
         None
     };
-    for dir in ["src", "tests", "checks", "examples", "benches", "build.rs"] {
-        let path = Path::new(dir);
-        if path.try_exists()? {
-            inspect_sources(path, tracked.as_deref())?;
-        }
-    }
-    Ok(())
+    inspect_sources(Path::new("crates"), tracked.as_deref())
 }
 
 #[derive(Deserialize)]
@@ -173,10 +167,11 @@ mod tests {
 
     #[test]
     fn tracking_requires_an_exact_path_only_in_jj_workspaces() {
-        let path = Path::new("checks/main.rs");
+        let path = Path::new("examples/conventions.rs");
         inspect_sources(path, None).expect("non-JJ checkout should still check syntax");
-        inspect_sources(path, Some("checks/main.rs\0")).expect("tracked checker should pass");
-        let error = inspect_sources(path, Some("checks/main.rs.bak\0"))
+        inspect_sources(path, Some("examples/conventions.rs\0"))
+            .expect("tracked checker should pass");
+        let error = inspect_sources(path, Some("examples/conventions.rs.bak\0"))
             .expect_err("a similar tracked file must not hide an untracked source");
         assert!(error.to_string().contains("JJ snapshot"));
     }

@@ -219,6 +219,6 @@ These are planned directions rather than available features. Reference sketch ge
 
 ## Sylph fork
 
-**Axylph currently uses [our Sylph fork](https://github.com/nrminor/sylph).** Its exact revision is pinned in `Cargo.toml` and `Cargo.lock`.
+**Axylph currently uses [our Sylph fork](https://github.com/nrminor/sylph).** Its exact revision is pinned in `crates/axylph/Cargo.toml` and `Cargo.lock`.
 
 The fork makes Sylph's sketch accumulation and profiling available as reusable library interfaces, so Axylph can accept new reads and profile them while keeping references loaded. It shares calculation code with the Sylph CLI; the fork provides the service integration that makes this workflow possible.

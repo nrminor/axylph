@@ -62,8 +62,8 @@ run = "cargo nextest run --locked --no-default-features --no-tests=fail"
 run = "cargo nextest run --locked --all-features --no-tests=fail --run-ignored all"
 
 [tasks.test-doc]
-description = "Test library examples when the package has a library"
-run = "if [ -f src/lib.rs ]; then cargo test --doc --locked --all-features; else echo 'No library target: no doctests to run.'; fi"
+description = "Test workspace library examples"
+run = "cargo test --doc --locked --workspace --all-features"
 
 [tasks.doc-check]
 run = "cargo doc --locked --all-features --no-deps"

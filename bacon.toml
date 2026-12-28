@@ -1,6 +1,6 @@
 default_job = "check"
 wrap = false
-watch = ["Cargo.lock", "mise.toml", "mise.lock", "rust-toolchain.toml"]
+watch = ["crates", "Cargo.lock", "mise.toml", "mise.lock", "rust-toolchain.toml"]
 on_change_strategy = "wait_then_restart"
 extraneous_args = false
 
