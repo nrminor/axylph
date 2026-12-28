@@ -1,7 +1,9 @@
+avoid-breaking-exported-api = false
+too-many-arguments-threshold = 4
 allow-unwrap-in-tests = false
 allow-expect-in-tests = true
-allow-panic-in-tests = true
-allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = false
+allow-indexing-slicing-in-tests = false
 disallowed-methods = [
     { path = "core::option::Option::unwrap_unchecked", reason = "Handle absence explicitly instead of invoking undefined behavior" },
     { path = "core::result::Result::unwrap_unchecked", reason = "Propagate the error or handle it explicitly" },
