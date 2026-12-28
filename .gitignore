@@ -11,6 +11,7 @@
 !/mise.toml
 !/mise.lock
 !/rust-toolchain.toml
+!/rustfmt.toml
 
 # CI
 !/.github/

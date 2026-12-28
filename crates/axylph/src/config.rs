@@ -421,11 +421,11 @@ fn load(path: Option<PathBuf>) -> Result<(FileConfig, PathBuf, Option<PathBuf>)>
         ),
         Err(error) if implicit && error.kind() == std::io::ErrorKind::NotFound => {
             (FileConfig::default(), None)
-        }
+        },
         Err(error) => {
             return Err(error)
                 .wrap_err_with(|| format!("could not read configuration {}", path.display()));
-        }
+        },
     };
     Ok((config, path, loaded))
 }
@@ -538,7 +538,7 @@ fn resolve_cli(cli: Cli) -> Result<Resolved> {
                 directory,
                 settings: Some(settings),
             }
-        }
+        },
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Some(CliCommand::Resume { directory }) => Command::Watch {
             directory,
@@ -552,7 +552,7 @@ fn resolve_cli(cli: Cli) -> Result<Resolved> {
                 path,
                 server: file.send.unwrap_or_default().resolve(server)?,
             }
-        }
+        },
         Some(CliCommand::Schema) => Command::Schema,
         Some(CliCommand::Finish { server }) => Command::Finish {
             server: file.finish.unwrap_or_default().resolve(server)?,
@@ -604,7 +604,7 @@ fn resolve_cli(cli: Cli) -> Result<Resolved> {
                 config_path: loaded_path,
             };
             Command::Serve(settings)
-        }
+        },
     };
     Ok(Resolved {
         command,

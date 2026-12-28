@@ -152,7 +152,7 @@ async fn dropping_paused_upload_cancels_blocked_reader_and_releases_admission() 
             loop {
                 match client.send(Cursor::new(Vec::<u8>::new()), |_| {}).await {
                     Err(Error::Flight(arrow_flight::error::FlightError::Tonic(status)))
-                        if status.code() == Code::ResourceExhausted => {}
+                        if status.code() == Code::ResourceExhausted => {},
                     result => break result,
                 }
             }

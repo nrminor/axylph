@@ -170,11 +170,11 @@ impl Client {
         while let Some(event) = upload.next().await {
             match event? {
                 UploadEvent::Receipt(progress) if !progress.complete => on_progress(progress),
-                UploadEvent::Receipt(_) => {}
+                UploadEvent::Receipt(_) => {},
                 UploadEvent::Completed(progress) => {
                     on_progress(progress);
                     return Ok(progress);
-                }
+                },
             }
         }
         Err(Error::MissingCompletion)

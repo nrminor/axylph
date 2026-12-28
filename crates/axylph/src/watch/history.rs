@@ -95,7 +95,7 @@ impl FastqWatcher {
             return match record {
                 Record::Attempt(o) if o.valid(&self.header.settings) && !self.index.known(o)? => {
                     Ok(())
-                }
+                },
                 Record::Changed(changes) => self.validate_changes(changes),
                 _ => Err(invalid("expected a fresh attempt or changed observation")),
             };
@@ -107,13 +107,13 @@ impl FastqWatcher {
                     && p.reads >= last.reads
                     && p.bases >= last.bases
                     && (!p.complete || (p.reads, p.bases) == (last.reads, last.bases))
-            }
+            },
             Record::Outcome(UploadOutcome::Completed(p)) => last.complete && *p == last,
             Record::Outcome(UploadOutcome::NotSent(_)) => upload.last.is_none(),
             Record::Outcome(UploadOutcome::PossiblyAccepted { cause, .. }) => match cause {
                 UploadFailure::SourceChanged(after) => {
                     last.complete && after.valid() && *after != upload.observation.stamp
-                }
+                },
                 UploadFailure::SourceUnavailable(_) => last.complete,
                 UploadFailure::Interrupted | UploadFailure::Transfer(_) => true,
             },
@@ -131,13 +131,13 @@ impl FastqWatcher {
             Record::Attempt(observation) => {
                 let attempt = UploadAttemptId::try_from(self.journal.row()).map_err(invalid)?;
                 self.active = Some(RecordedUpload::new(observation, attempt));
-            }
+            },
             Record::Receipt(p) => {
                 let active = self.active.as_mut().ok_or_else(|| invalid("no attempt"))?;
                 self.index.bookmark(active, start)?;
                 active.last = Some(p);
                 active.count = active.count.saturating_add(1);
-            }
+            },
             Record::Outcome(outcome) => self.publish_outcome(outcome)?,
             Record::Changed(changes) => {
                 for ChangedFile { pause, observation } in changes {
@@ -147,7 +147,7 @@ impl FastqWatcher {
                         UploadPauseCause::ChangedSincePriorObservation,
                     )?;
                 }
-            }
+            },
             Record::Decision { pause, action } => {
                 self.index.resolve(pause, action)?;
                 self.status.stopped = action == UploadRecoveryAction::Stop;
@@ -158,7 +158,7 @@ impl FastqWatcher {
                 };
                 self.waiting.clear();
                 self.status.pending = 0;
-            }
+            },
         }
         Ok(())
     }
@@ -170,11 +170,11 @@ impl FastqWatcher {
             UploadOutcome::Completed(_) => {
                 self.index.remember(&upload.observation)?;
                 self.status.completed = self.status.completed.saturating_add(1);
-            }
+            },
             UploadOutcome::NotSent(reason) => {
                 self.status.unsent = self.status.unsent.saturating_add(1);
                 self.last_unsent = Some((upload.observation, reason));
-            }
+            },
             UploadOutcome::PossiblyAccepted { pause, cause } => {
                 self.publish_pause(
                     pause,
@@ -186,7 +186,7 @@ impl FastqWatcher {
                         failure: cause,
                     },
                 )?;
-            }
+            },
         }
         Ok(())
     }

@@ -57,7 +57,7 @@ impl TryFrom<StatusQuery> for Inspection {
                     .transpose()
                     .map_err(|_| "invalid attempt cursor")?;
                 Ok(Self::Attempts(id))
-            }
+            },
             (None, None, Some(attempt), None, None, offset) => Ok(Self::Receipts {
                 attempt,
                 offset: offset.unwrap_or_default(),
@@ -215,11 +215,11 @@ impl FastqWatcher {
         match command.ok_or_else(|| invalid("control channel closed"))? {
             Control::Inspect(selection, reply) => {
                 let _ = reply.send(self.status_reply(selection));
-            }
+            },
             Control::Decide(id, decision, reply) => {
                 let status = self.resolve_upload_pause(id, decision).await;
                 let _ = reply.send(status);
-            }
+            },
         }
 
         // A paused operator can still inspect the failure. Outside a pause,
@@ -249,7 +249,7 @@ impl FastqWatcher {
             Err(e) => {
                 self.block(&e);
                 return StatusCode::SERVICE_UNAVAILABLE;
-            }
+            },
         };
         if let Some(prior) = prior {
             return if prior == action {

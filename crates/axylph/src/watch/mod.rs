@@ -106,7 +106,7 @@ mod unix_path {
                 return Err(serde::de::Error::custom(
                     "expected a string for a UTF-8 path",
                 ));
-            }
+            },
         };
         if bytes.contains(&0) {
             return Err(serde::de::Error::custom("NUL in path"));

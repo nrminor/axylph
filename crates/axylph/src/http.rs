@@ -140,7 +140,7 @@ impl Sessions {
                     "invalid_request",
                     "expected a JSON object with one reference name",
                 );
-            }
+            },
         };
         let Some(path) = self.references.get(&selection.reference) else {
             return rejection(
@@ -186,7 +186,7 @@ fn failure_response(error: &Error) -> Response {
     let status = match error {
         Error::SessionClosed | Error::NoSession | Error::SessionConflict | Error::SessionBusy => {
             StatusCode::CONFLICT
-        }
+        },
         Error::Profile(_) => StatusCode::UNPROCESSABLE_ENTITY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };

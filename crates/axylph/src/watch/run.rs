@@ -181,17 +181,17 @@ impl FastqWatcher {
         self.record(Record::Attempt(observation.clone())).await?;
         // The intent sync itself can be slow. Check both views again before polling.
         match observation.matches(&file, &self.header) {
-            Ok(true) => {}
+            Ok(true) => {},
             Ok(false) => {
                 self.record_outcome(UploadOutcome::NotSent("source changed".to_owned()))
                     .await?;
                 return Ok(interval);
-            }
+            },
             Err(e) => {
                 self.record_outcome(UploadOutcome::NotSent(e.to_string()))
                     .await?;
                 return Err(input(e));
-            }
+            },
         }
         self.source = Some(file);
         let result = self.transfer(reader, controls).await;
@@ -226,20 +226,20 @@ impl FastqWatcher {
                     self.record(Record::Receipt(p)).await?;
                     complete_receipt = p.complete;
                     continue;
-                }
+                },
                 Some(Ok(UploadEvent::Completed(p))) => {
                     self.finish_upload(p).await?;
                     return Ok(Duration::ZERO);
-                }
+                },
                 Some(Err(Error::Connection(e))) => {
                     self.record_outcome(UploadOutcome::NotSent(e.to_string()))
                         .await?;
                     return Ok(Duration::from_secs(5));
-                }
+                },
                 Some(Err(e)) => {
                     let message = e.to_string();
                     UploadFailure::Transfer(message.chars().take(2048).collect())
-                }
+                },
                 None => UploadFailure::Interrupted,
             };
             self.record_outcome(UploadOutcome::possibly_accepted(outcome)?)

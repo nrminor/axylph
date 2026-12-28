@@ -140,7 +140,7 @@ impl Live {
                     Err(e)
                         if e.downcast_ref::<std::io::Error>()
                             .is_some_and(|i| i.kind() == std::io::ErrorKind::ConnectionRefused) => {
-                    }
+                    },
                     Err(e) => return Err(e),
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;

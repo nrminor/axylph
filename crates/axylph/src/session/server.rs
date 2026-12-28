@@ -233,7 +233,7 @@ impl Control {
 
     pub(crate) async fn finish(&self) -> Result<Arc<ProfileSnapshot>, Arc<Error>> {
         match self.ingestion.close(CloseReason::Finish) {
-            Some(CloseReason::Finish) => {}
+            Some(CloseReason::Finish) => {},
             Some(CloseReason::Shutdown) => return Err(Arc::new(Error::SessionClosed)),
             None => return Err(Arc::new(Error::NoSession)),
         }
@@ -467,7 +467,7 @@ impl Worker {
                 let published = sample.publish_session(expected, None, None)?;
                 self.current = None;
                 return Ok(published);
-            }
+            },
             Change::Profile { profiler, .. } => (profiler, None),
             Change::Open {
                 name,
@@ -478,7 +478,7 @@ impl Worker {
                 let profiler =
                     Profiler::open_syldb(path, ProfileOptions::default(), workers.get())?;
                 (profiler, Some(name))
-            }
+            },
         };
         let mut next = Analysis::new(profiler, self.params)?;
         // An upload or close may have started while the database was opening.
@@ -510,10 +510,10 @@ impl Worker {
                 Ok(snapshot) => {
                     obs.snapshot = Some(snapshot);
                     obs.refresh_error = None;
-                }
+                },
                 Err(error) => {
                     obs.refresh_error = Some(Arc::new(RefreshFailure { checkpoint, error }));
-                }
+                },
             }
         });
         Ok(())

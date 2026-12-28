@@ -41,7 +41,7 @@ pub async fn signal_binary(pid: u32, signal: &str) -> Result<()> {
                 .await
                 .wrap_err("timed out killing/reaping /bin/kill")??;
             return Err(error).wrap_err("/bin/kill must complete within five seconds");
-        }
+        },
     };
     ensure!(status.success(), "signal {signal} to {pid}: {status}");
     Ok(())

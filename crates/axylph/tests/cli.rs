@@ -69,7 +69,7 @@ fn preserve_failure(outcome: Result<()>, cleanup: Result<()>) -> Result<()> {
     match (outcome, cleanup) {
         (Err(original), Err(cleanup)) => {
             Err(original.wrap_err(format!("cleanup also failed: {cleanup:#}")))
-        }
+        },
         (Err(original), Ok(())) => Err(original),
         (Ok(()), cleanup) => cleanup,
     }
@@ -105,7 +105,7 @@ async fn output(directory: &Path, args: &[&str], environment: &[(&str, &str)]) -
                 .await
                 .wrap_err("kill/reap timed-out CLI")??;
             Err(error).wrap_err_with(|| format!("CLI did not exit: {args:?}"))
-        }
+        },
     }
 }
 
@@ -779,7 +779,7 @@ impl FinishRequest<'_> {
                 );
                 serde_json::from_slice(&result.stdout)
                     .wrap_err("finish CLI stdout must contain the complete JSON snapshot")
-            }
+            },
         }
     }
 }
@@ -1057,7 +1057,7 @@ async fn require_connection_closed(stream: TcpStream) -> Result<()> {
             count < 65_536,
             "connection exceeded closure observation budget"
         ),
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {},
         Err(error) => return Err(error).wrap_err("observe connection closure after shutdown"),
     }
     Ok(())

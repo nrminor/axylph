@@ -705,8 +705,8 @@ impl SseReader {
                     "data" => {
                         data.push_str(value);
                         data.push('\n');
-                    }
-                    _ => {}
+                    },
+                    _ => {},
                 }
                 assert!(
                     data.len() <= 1_048_576,

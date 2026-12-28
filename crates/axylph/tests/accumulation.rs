@@ -188,7 +188,7 @@ async fn wait_until_idle(address: SocketAddr) -> Result<Vec<Progress>, Error> {
     loop {
         match upload(address, batch(&[])?).await {
             Err(Error::Flight(FlightError::Tonic(status)))
-                if status.code() == Code::ResourceExhausted => {}
+                if status.code() == Code::ResourceExhausted => {},
             result => return result,
         }
     }

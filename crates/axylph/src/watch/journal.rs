@@ -253,8 +253,8 @@ impl Journal {
             Record::Changed(changes) => {
                 let count = u64::try_from(changes.len()).map_err(io::Error::other)?;
                 self.check_capacity(count.saturating_add(1))?;
-            }
-            _ => {}
+            },
+            _ => {},
         }
         self.check_checkpoint()?;
         self.write(record)?;
@@ -291,8 +291,8 @@ impl Journal {
             Some(_) => {
                 self.previous = Some(self.boundary);
                 self.boundary = self.end;
-            }
-            None => {}
+            },
+            None => {},
         }
         Ok(record)
     }

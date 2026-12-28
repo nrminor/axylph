@@ -276,7 +276,7 @@ impl SketchState {
                 let status = Status::resource_exhausted(error.to_string());
                 self.failure = Some(Arc::new(error));
                 return Err(status);
-            }
+            },
         };
         // Protocol validation has already rejected every null sequence.
         if let Err(error) = self.sketcher.extend(sequences.iter().flatten()) {
@@ -293,10 +293,10 @@ impl SketchState {
             let status = match &error {
                 SketchError::MarkerCountOverflow { .. } | SketchError::ReadCountLimit { .. } => {
                     Status::resource_exhausted(error.to_string())
-                }
+                },
                 SketchError::InvalidParameters { .. } | SketchError::InvalidRead { .. } => {
                     Status::internal(error.to_string())
-                }
+                },
             };
             // Record this inside the job: its response may already be cancelled.
             self.failure = Some(Arc::new(Error::Sketch(error)));
@@ -457,7 +457,7 @@ fn validate_message(
                 }
             }
             *seen_schema = true;
-        }
+        },
         MessageHeader::RecordBatch => {
             if data.flight_descriptor.is_some() {
                 return Err(Status::invalid_argument("unexpected Flight descriptor"));
@@ -476,7 +476,7 @@ fn validate_message(
             if rows > limits.batch_reads {
                 return Err(Status::resource_exhausted("too many reads in one batch"));
             }
-        }
+        },
         _ => return Err(Status::invalid_argument("unsupported IPC message")),
     }
     Ok(())

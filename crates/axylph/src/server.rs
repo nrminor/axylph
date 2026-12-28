@@ -73,7 +73,7 @@ impl Monitor<'_> {
             Owner::Receiver(receiver) => {
                 let status = receiver.ingestion_status();
                 (status.processed, status.ingestion_error, None)
-            }
+            },
             Owner::Server(server) => {
                 let view = server.current();
                 (
@@ -81,7 +81,7 @@ impl Monitor<'_> {
                     view.ingestion_error().cloned(),
                     Some(view),
                 )
-            }
+            },
         };
 
         let observation = observation.as_deref();
@@ -134,7 +134,7 @@ impl Owner {
             (Self::Receiver(receiver), _) => receiver.clone().router(),
             (Self::Server(server), Some(p)) if !p.references.is_empty() => {
                 server.router_with_references(p.references.clone(), p.workers)
-            }
+            },
             (Self::Server(server), _) => server.router(),
         }
     }
@@ -162,7 +162,7 @@ impl Owner {
             Self::Receiver(receiver) => {
                 receiver.close_and_drain().await;
                 Ok(())
-            }
+            },
             Self::Server(server) => server
                 .shutdown()
                 .await

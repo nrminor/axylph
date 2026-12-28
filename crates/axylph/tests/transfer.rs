@@ -294,7 +294,7 @@ async fn dropping_send_releases_admission_before_blocked_input_and_preserves_pre
             loop {
                 match client.send(Cursor::new(Vec::<u8>::new()), |_| {}).await {
                     Err(Error::Flight(arrow_flight::error::FlightError::Tonic(status)))
-                        if status.code() == Code::ResourceExhausted => {}
+                        if status.code() == Code::ResourceExhausted => {},
                     result => break result,
                 }
             }

@@ -35,18 +35,18 @@ async fn run(cli: config::Resolved) -> color_eyre::Result<ExitCode> {
     }
     let mut display = display::Display::new(cli.display);
     match cli.command {
-        Command::Schema => {}
+        Command::Schema => {},
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Watch {
             directory,
             settings,
         } => {
             return watch_command(directory, settings, &display).await;
-        }
+        },
         Command::Finish { server } => return finish_command(&server, &mut display).await,
         Command::Serve(settings) => {
             server::run(settings, &mut display).await?;
-        }
+        },
         Command::Send { path, server } => {
             let input =
                 File::open(&path).wrap_err_with(|| format!("could not open {}", path.display()))?;
@@ -68,7 +68,7 @@ async fn run(cli: config::Resolved) -> color_eyre::Result<ExitCode> {
                     }
                 };
                 match result {
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {},
                     Some(Err(error)) => {
                         display.update(
                             vec![
@@ -78,7 +78,7 @@ async fn run(cli: config::Resolved) -> color_eyre::Result<ExitCode> {
                             true,
                         );
                         return Err(error);
-                    }
+                    },
                     None => {
                         display.update(
                             vec![
@@ -88,7 +88,7 @@ async fn run(cli: config::Resolved) -> color_eyre::Result<ExitCode> {
                             true,
                         );
                         return Ok(ExitCode::FAILURE);
-                    }
+                    },
                 }
             } else {
                 client
@@ -96,7 +96,7 @@ async fn run(cli: config::Resolved) -> color_eyre::Result<ExitCode> {
                     .await
                     .wrap_err_with(|| format!("could not transfer {}", path.display()))?;
             }
-        }
+        },
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -159,7 +159,7 @@ async fn finish_command(
         Some(Err(error)) => {
             display.update(vec!["Finish failed".to_owned()], true);
             Err(error)
-        }
+        },
         None => {
             display.update(
                 vec![
@@ -169,6 +169,6 @@ async fn finish_command(
                 true,
             );
             Ok(ExitCode::FAILURE)
-        }
+        },
     }
 }
