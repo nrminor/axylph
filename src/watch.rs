@@ -7,11 +7,11 @@ mod record;
 use crate::{Client, IngestionId, Limits};
 use index::HistoryIndex;
 use journal::Journal;
-use record::RecordedUpload;
 pub use record::{
     AttemptState, FileStamp, UploadAttempt, UploadAttemptId, UploadFailure, UploadPause,
     UploadPauseCause, UploadRecoveryAction,
 };
+use record::{RecordedUpload, UploadOutcome};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::OnceCell,
@@ -494,7 +494,7 @@ impl FastqWatcher {
     /// Fails on contention, malformed history, invalid credentials or synchronization failure.
     pub async fn open(dir: impl AsRef<Path>) -> Result<Self, WatchError> {
         let dir = std::path::absolute(dir)?;
-        spawn_blocking(move || {
+        let mut watcher = spawn_blocking(move || {
             let mut journal = Journal::acquire(dir, false)?;
             let replay = |source| WatchError::Replay { row: 0, source };
             let (header, reader) = journal.header().map_err(replay)?;
@@ -505,10 +505,18 @@ impl FastqWatcher {
                 .map_err(WatchError::Settings)?;
             let mut watcher = Self::new(header, journal)?;
             watcher.recover(reader)?;
-            Ok(watcher)
+            Ok::<_, WatchError>(watcher)
         })
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)??;
+        if watcher.active.is_some() {
+            watcher
+                .record_outcome(UploadOutcome::possibly_accepted(
+                    UploadFailure::Interrupted,
+                )?)
+                .await?;
+        }
+        Ok(watcher)
     }
 
     /// Inspect the retained run summary without starting an upload.

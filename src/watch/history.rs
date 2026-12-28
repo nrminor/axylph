@@ -5,7 +5,6 @@ use super::{
     index::HistoryIndex,
     invalid,
     journal::Position,
-    random_id,
     record::{ChangedFile, Observation, Record, RecordedUpload, UploadOutcome},
 };
 use crate::Progress;
@@ -14,6 +13,7 @@ use std::{
     fs::File,
     io::{self, BufReader},
 };
+use tokio::task::spawn_blocking;
 
 impl FastqWatcher {
     pub(super) fn recover(&mut self, mut reader: BufReader<File>) -> Result<(), WatchError> {
@@ -35,20 +35,24 @@ impl FastqWatcher {
         // Don't mutate either authoritative file until the entire replay and
         // the surviving checkpoint agree. Even a complete receipt isn't an outcome.
         self.journal.resync()?;
-        if self.active.is_some() {
-            self.record_outcome(UploadOutcome::PossiblyAccepted {
-                pause: UploadPauseId(random_id()?),
-                cause: UploadFailure::Interrupted,
-            })?;
-        }
         Ok(())
     }
 
-    fn record_outcome(&mut self, outcome: UploadOutcome) -> io::Result<()> {
-        let record = Record::Outcome(outcome);
+    pub(super) async fn record_outcome(&mut self, outcome: UploadOutcome) -> io::Result<()> {
+        self.record(Record::Outcome(outcome)).await
+    }
+
+    pub(super) async fn record(&mut self, record: Record) -> io::Result<()> {
         self.validate(&record)?;
         let start = self.journal.position();
-        self.journal.append(&record)?;
+        let mut journal = self.journal.clone();
+        let (journal, record) = spawn_blocking(move || {
+            journal.append(&record)?;
+            Ok::<_, io::Error>((journal, record))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.journal = journal;
         self.publish(record, start)
     }
 

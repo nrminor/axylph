@@ -1,9 +1,9 @@
 //! Stable observations, upload outcomes and operator decisions shared by recording and replay.
-use super::{UploadPauseId, WatchSettings, unix_path};
+use super::{UploadPauseId, WatchSettings, random_id, unix_path};
 use crate::Progress;
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
+    fmt, io,
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     str::FromStr,
@@ -152,6 +152,15 @@ pub(super) enum UploadOutcome {
         pause: UploadPauseId,
         cause: UploadFailure,
     },
+}
+
+impl UploadOutcome {
+    pub(super) fn possibly_accepted(cause: UploadFailure) -> io::Result<Self> {
+        Ok(Self::PossiblyAccepted {
+            pause: UploadPauseId(random_id()?),
+            cause,
+        })
+    }
 }
 
 /// Why an attempted upload could not be recorded as complete.

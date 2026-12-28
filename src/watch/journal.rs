@@ -7,7 +7,8 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const FRAME: u64 = 65_536;
@@ -82,10 +83,13 @@ impl Position {
     }
 }
 
+// The sole writer passes a copy of its cursor into each blocking append.
+// Shared file handles keep both locks alive even if the waiter is cancelled.
+#[derive(Clone)]
 pub(super) struct Journal {
-    path: PathBuf,
-    directory: File,
-    log: File,
+    path: Arc<Path>,
+    directory: Arc<File>,
+    log: Arc<File>,
     end: Position,
     boundary: Position,
     // Only a final non-receipt may have survived ahead of its checkpoint.
@@ -116,9 +120,9 @@ impl Journal {
             ));
         }
         Ok(Self {
-            path,
-            directory,
-            log,
+            path: path.into(),
+            directory: Arc::new(directory),
+            log: Arc::new(log),
             end: Position::default(),
             boundary: Position::default(),
             previous: None,
@@ -127,8 +131,8 @@ impl Journal {
 
     fn verify(&self) -> io::Result<()> {
         for (path, handle) in [
-            (self.path.clone(), &self.directory),
-            (self.path.join("journal"), &self.log),
+            (self.path.as_ref(), &self.directory),
+            (&self.path.join("journal"), &self.log),
         ] {
             let named = fs::symlink_metadata(path)?;
             let held = handle.metadata()?;
@@ -230,7 +234,7 @@ impl Journal {
         write!(tag, "{crc:08x} ")?;
         frame.write_all(b"\n")?;
         self.end.advance(frame.0.len(), crc)?;
-        (&self.log).write_all(&frame.0)?;
+        self.log.as_ref().write_all(&frame.0)?;
         self.log.sync_all()
     }
 
