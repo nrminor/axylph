@@ -10,6 +10,7 @@
 
 mod client;
 mod error;
+mod ingestion;
 mod observation;
 mod protocol;
 mod receiver;
@@ -22,11 +23,12 @@ use serde::{Deserialize, Serialize};
 pub use self::{
     client::Client,
     error::Error,
+    ingestion::IngestionStatus,
     observation::{
         Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId, SessionState,
     },
     protocol::IngestionId,
-    receiver::{IngestionStatus, Receiver},
+    receiver::Receiver,
     session::{Server, ServerBuilder, Session, SessionBuilder},
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]

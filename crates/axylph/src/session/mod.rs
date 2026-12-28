@@ -15,7 +15,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     Error, Limits, Observation, ProfileSnapshot, Receiver, SessionId, SessionState,
-    receiver::Ingestion,
+    ingestion::Ingestion,
 };
 
 use worker::{Change, Control};

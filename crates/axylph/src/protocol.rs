@@ -4,6 +4,7 @@ use std::{
 };
 
 use arrow_array::{Array, BinaryArray, RecordBatch};
+use arrow_flight::PutResult;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 use tonic::Status;
@@ -76,33 +77,18 @@ pub fn validate_batch(batch: &RecordBatch, limits: Limits) -> Result<(&BinaryArr
         let (Some(id), Some(sequence)) = (id, sequence) else {
             return Err(Status::invalid_argument("missing read data"));
         };
-        if id.is_empty()
-            || sequence.is_empty()
-            || !sequence
-                .iter()
-                .all(|base| b"ACGTURYSWKMBDHVNacgturyswkmbdhvn".contains(base))
-        {
-            return Err(Status::invalid_argument(
-                "reads need an identifier and nonempty IUPAC nucleotide letters",
-            ));
-        }
-        if let Some(quality) = quality
-            && (quality.len() != sequence.len() || !quality.iter().all(|q| (33..=126).contains(q)))
-        {
-            return Err(Status::invalid_argument(
-                "quality must have one printable Phred+33 byte per base",
-            ));
-        }
-        for length in [id.len(), sequence.len(), quality.map_or(0, <[u8]>::len)] {
-            bytes = bytes
-                .checked_add(length)
-                .ok_or_else(|| Status::resource_exhausted("batch size overflow"))?;
-        }
+        read::validate(id, sequence, quality)?;
+
+        let lengths = [id.len(), sequence.len(), quality.map_or(0, <[u8]>::len)];
+        bytes = lengths
+            .into_iter()
+            .try_fold(bytes, usize::checked_add)
+            .ok_or_else(|| Status::resource_exhausted("batch size overflow"))?;
+
+        let length = u64::try_from(sequence.len())
+            .map_err(|_| Status::resource_exhausted("sequence too long"))?;
         bases = bases
-            .checked_add(
-                u64::try_from(sequence.len())
-                    .map_err(|_| Status::resource_exhausted("sequence too long"))?,
-            )
+            .checked_add(length)
             .ok_or_else(|| Status::resource_exhausted("base count overflow"))?;
     }
     if bytes > limits.batch_bytes {
@@ -113,15 +99,56 @@ pub fn validate_batch(batch: &RecordBatch, limits: Limits) -> Result<(&BinaryArr
     Ok((sequences, bases))
 }
 
+mod read {
+    use tonic::Status;
+
+    pub(super) fn validate(
+        id: &[u8],
+        sequence: &[u8],
+        quality: Option<&[u8]>,
+    ) -> Result<(), Status> {
+        const IUPAC: &[u8] = b"ACGTURYSWKMBDHVNacgturyswkmbdhvn";
+
+        if id.is_empty() || sequence.is_empty() || !sequence.iter().all(|base| IUPAC.contains(base))
+        {
+            return Err(Status::invalid_argument(
+                "reads need an identifier and nonempty IUPAC nucleotide letters",
+            ));
+        }
+
+        let Some(quality) = quality else {
+            return Ok(());
+        };
+        if quality.len() != sequence.len() || !quality.iter().all(|q| (33..=126).contains(q)) {
+            return Err(Status::invalid_argument(
+                "quality must have one printable Phred+33 byte per base",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 impl Progress {
+    /// Serialize a validated progress update or the terminal receipt.
+    pub(crate) fn receipt(self) -> Result<PutResult, Status> {
+        let metadata = serde_json::to_vec(&self).map_err(|error| {
+            let mut status = Status::internal("could not encode upload receipt");
+            status.set_source(Arc::new(error));
+            status
+        })?;
+        Ok(PutResult {
+            app_metadata: metadata.into(),
+        })
+    }
+
     /// Return prospective receipt totals for a validated batch.
     pub(crate) fn advance(self, rows: usize, bases: u64) -> Result<Self, Status> {
+        let rows =
+            u64::try_from(rows).map_err(|_| Status::resource_exhausted("read count overflow"))?;
         let reads = self
             .reads
-            .checked_add(
-                u64::try_from(rows)
-                    .map_err(|_| Status::resource_exhausted("read count overflow"))?,
-            )
+            .checked_add(rows)
             .ok_or_else(|| Status::resource_exhausted("read count overflow"))?;
         let bases = self
             .bases

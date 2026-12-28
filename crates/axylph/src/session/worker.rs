@@ -20,8 +20,8 @@ use tokio::{
 
 use crate::{
     Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId,
+    ingestion::{CloseReason, Ingestion, ProfileCapture},
     observation::PublishedSession,
-    receiver::{CloseReason, Ingestion, ProfileCapture},
 };
 
 // HTTP handlers share the same operations as Rust callers, but retaining a

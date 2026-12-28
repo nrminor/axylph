@@ -3,7 +3,7 @@
 use core::{future::Future, time::Duration};
 use std::{collections::HashMap, io::Cursor, path::Path, sync::Arc};
 
-use arrow_array::{BinaryArray, RecordBatch};
+use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
 use arrow_flight::{
     Action, FlightClient, FlightData, FlightDescriptor, encode::FlightDataEncoderBuilder,
     error::FlightError,
@@ -12,8 +12,10 @@ use arrow_schema::{DataType, Field, Schema};
 use axylph::{Client, Error, IngestionId, Limits, Progress, Receiver, Server};
 use color_eyre::eyre::{Result, ensure, eyre};
 use futures_util::{TryStreamExt, stream};
-use sylph::profile::{ProfileOptions, Profiler};
-use sylph::read_sketch::{Deduplication, ReadSketcher, SketchParams};
+use sylph::{
+    profile::{ProfileOptions, Profiler},
+    read_sketch::{Deduplication, ReadSketcher, SketchParams},
+};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -279,7 +281,7 @@ async fn encoded_read() -> Result<(FlightData, FlightData)> {
     // Arrow schema metadata is required and is distinct from Flight app_metadata.
     let metadata = HashMap::from([("axylph.version".to_owned(), "0".to_owned())]);
     let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
-    let columns: Vec<Arc<dyn arrow_array::Array>> = vec![
+    let columns: Vec<ArrayRef> = vec![
         Arc::new(BinaryArray::from_vec(vec![b"three"])),
         Arc::new(BinaryArray::from_vec(vec![b"TT"])),
         Arc::new(BinaryArray::from_vec(vec![b"II"])),
@@ -325,7 +327,15 @@ fn invalid_uploads(
     batch: &FlightData,
     matching: &FlightDescriptor,
 ) -> Vec<(String, Vec<FlightData>)> {
-    let mut cases = Vec::new();
+    let mut cases = vec![
+        ("no messages".to_owned(), Vec::new()),
+        ("missing schema".to_owned(), vec![batch.clone()]),
+        (
+            "second schema".to_owned(),
+            vec![schema.clone(), schema.clone()],
+        ),
+        ("invalid IPC header".to_owned(), vec![FlightData::default()]),
+    ];
     for length in [0, 1, 15, 17, 32] {
         let mut malformed = schema.clone();
         malformed.flight_descriptor = Some(FlightDescriptor::new_cmd(vec![0; length]));
@@ -371,6 +381,39 @@ fn invalid_uploads(
         vec![guarded, metadata_batch],
     ));
     cases
+}
+
+#[tokio::test]
+async fn a_batch_with_fewer_columns_than_announced_keeps_decoder_details_local() -> Result<()> {
+    let receiver = receiver()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    serve_during(listener, &receiver, async {
+        let channel = Endpoint::from_shared(endpoint)?.connect().await?;
+        let mut client = FlightClient::new(channel);
+        let (schema, _) = encoded_read().await?;
+
+        // Both messages are valid IPC in isolation, but this batch cannot
+        // be decoded under the three-column upload schema.
+        let ids: ArrayRef = Arc::new(BinaryArray::from_vec(vec![b"one"]));
+        let batch = RecordBatch::try_from_iter([("id", ids)])?;
+        let encoded = FlightDataEncoderBuilder::new().build(stream::iter([Ok(batch)]));
+        let mut messages: Vec<_> = encoded.try_collect().await?;
+        ensure!(messages.len() == 2);
+        let batch = messages
+            .pop()
+            .ok_or_else(|| eyre!("missing one-column batch"))?;
+
+        let mut replies = client.do_put(stream::iter([Ok(schema), Ok(batch)])).await?;
+        let reply = replies.try_next().await;
+        ensure!(
+            matches!(&reply, Err(FlightError::Tonic(status))
+                if status.code() == Code::InvalidArgument && status.message() == "invalid IPC batch"),
+            "expected a redacted decoding failure, got {reply:?}"
+        );
+        ensure!(receiver.ingestion_status().processed.reads() == 0);
+        Ok(())
+    }).await
 }
 
 #[tokio::test]
