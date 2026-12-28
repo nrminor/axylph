@@ -21,9 +21,9 @@ axylph serve \
 
 The terminal HUD shows connection details, live read/base counts, and profile status. The server listens on `127.0.0.1:50051` by default; add `--listen 0.0.0.0:50051` to accept clients from other machines. Use a trusted network: authentication and TLS must be provided outside Axylph.
 
-Match `k` to your reference and choose a positive `c` no greater than the reference's minimum `c`. Running just `axylph` starts a sketch-only server; adding `--reference` enables profiling.
+Match `k` to your reference and choose a positive `c` no greater than the reference's minimum `c`. With no configuration, `axylph` starts a sketch-only server.
 
-Currently, each Axylph instance assumes it's receiving reads for a single sample-level entity. This may change in the future.
+Each server accumulates one sample. List compatible databases under `[serve.references]` in `axylph.toml` to switch references over HTTP between uploads, without restarting the server or resending reads.
 
 ## Send reads as they arrive
 
@@ -107,8 +107,6 @@ The server exposes these interfaces on the same address and port:
 | `GET /profile` | Read the current snapshot without triggering a calculation or closing the sample. |
 | `GET /events` | Stream status and cumulative profiles as Server-Sent Events. |
 | `POST /finish` | Return the final profile, used by `axylph finish`. |
-
-The observation and finish endpoints require profiling to be enabled. Compare `profile.checkpoint` with `status.processed` to see whether a profile covers all the reads processed so far.
 
 ## Save the result
 
@@ -209,8 +207,6 @@ Other environment overrides are `AXYLPH_LISTEN`, `AXYLPH_REFRESH_INTERVAL_MS`, `
 
 ## Roadmap
 
-Next: **change references without restarting.** Attach, replace, or remove a reference on a running server, and profile the same compatible sample evidence against different databases.
-
 Further work on the roadmap, with scope and ordering still open:
 
 - **Show leading profile hits in the terminal.** Extend the HUD beyond progress counts to preview results as they develop.
@@ -219,7 +215,7 @@ Further work on the roadmap, with scope and ordering still open:
 - **Manage memory for larger runs.** Measure reference and sample memory costs, then design useful budgets and admission controls.
 - **Strengthen the library and diagnostics.** Review internal API boundaries and naming, and improve failure messages.
 
-These are planned directions rather than available features. Reference sketch generation may be explored alongside runtime reference management; its scope is still undecided.
+These are planned directions rather than available features. Reference sketch generation is still undecided.
 
 ## Sylph fork
 

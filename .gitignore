@@ -58,6 +58,7 @@
 !/tests/sessions.rs
 !/tests/support/
 !/tests/support/cli_process.rs
+!/tests/support/session_cli.rs
 !/tests/support/watch_cli.rs
 !/tests/support/watch_live.rs
 !/tests/support/profile_oracle.rs

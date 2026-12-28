@@ -33,6 +33,8 @@ mod profile_oracle;
 
 #[path = "support/finish_tests.rs"]
 mod finish_tests;
+#[path = "support/session_cli.rs"]
+mod session_cli;
 
 use cli_process::binary;
 #[cfg(unix)]

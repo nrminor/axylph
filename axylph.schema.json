@@ -82,6 +82,14 @@
         "reference": {
           "type": "string"
         },
+        "references": {
+          "description": "Opt into HTTP session changes by naming trusted local databases.\nNames may contain 1–24 ASCII letters, digits, underscores or hyphens.\nThe name \"startup\" is reserved for the initial reference.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
         "refresh_interval_ms": {
           "type": "integer",
           "format": "uint64",

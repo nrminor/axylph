@@ -1,6 +1,8 @@
 //! CLI and partial configuration resolution for the executable.
 
-use std::{env, fs, net::SocketAddr, path::PathBuf, str::FromStr, time::SystemTime};
+use std::{
+    collections::BTreeMap, env, fs, net::SocketAddr, path::PathBuf, str::FromStr, time::SystemTime,
+};
 
 use axylph::Limits;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -158,6 +160,12 @@ struct FileConfig {
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FileServe {
+    /// Opt into HTTP session changes by naming trusted local databases.
+    /// Names may contain 1–24 ASCII letters, digits, underscores or hyphens.
+    /// The name "startup" is reserved for the initial reference.
+    #[serde(default)]
+    #[schemars(with = "BTreeMap<String, String>")]
+    references: BTreeMap<String, PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     reference: Option<PathBuf>,
@@ -436,17 +444,15 @@ fn profiling(
     serve: &FileServe,
     config_path: &std::path::Path,
 ) -> Result<Option<server::Profiling>> {
+    let base = config_path
+        .parent()
+        .ok_or_else(|| eyre!("missing configuration directory"))?;
     let reference = if let Some(path) = &args.reference {
         Some(std::path::absolute(path)?)
     } else if let Some(path) = environment::<PathBuf>("AXYLPH_REFERENCE")? {
         Some(std::path::absolute(path)?)
     } else {
-        serve.reference.as_ref().map(|path| {
-            config_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("/"))
-                .join(path)
-        })
+        serve.reference.as_ref().map(|path| base.join(path))
     };
     let workers = if let Some(value) = args.profile_workers {
         Some(value)
@@ -458,15 +464,37 @@ fn profiling(
     } else {
         environment("AXYLPH_REFRESH_INTERVAL_MS")?.or(serve.refresh_interval_ms)
     };
-    if reference.is_none() && (workers.is_some() || interval.is_some()) {
-        bail!("profiling options require a reference");
-    }
-    let Some(reference) = reference else {
+    if reference.is_none() && serve.references.is_empty() {
+        if workers.is_some() || interval.is_some() {
+            bail!("profiling options require a reference or named references");
+        }
         return Ok(None);
-    };
+    }
+    let mut references = BTreeMap::new();
+    for (name, path) in &serve.references {
+        if name == "startup"
+            || name.is_empty()
+            || name.len() > 24
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            bail!(
+                "invalid reference name {name:?}; use 1–24 letters, digits, _ or - (startup is reserved)"
+            );
+        }
+        references.insert(name.clone(), base.join(path));
+    }
+    if !references.is_empty()
+        && let Some(path) = &reference
+    {
+        references.insert("startup".into(), path.clone());
+    }
     let workers = workers.unwrap_or_else(worker_count);
     let interval = std::time::Duration::from_millis(interval.unwrap_or(1000));
-    Ok(Some(server::Profiling::new(reference, workers, interval)?))
+    Ok(Some(server::Profiling::new(
+        reference, references, workers, interval,
+    )?))
 }
 
 /// Parse arguments and resolve active configuration sources.

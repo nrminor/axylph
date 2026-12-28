@@ -1,6 +1,9 @@
 //! Executable-owned listeners and shutdown lifecycle.
 
-use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, pin::pin, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, net::SocketAddr, num::NonZeroUsize, path::PathBuf, pin::pin, sync::Arc,
+    time::Duration,
+};
 
 use axylph::{Limits, Observation, Receiver, RefreshFailure, Server, ServerSettings};
 use color_eyre::eyre::{Result, WrapErr, eyre};
@@ -115,7 +118,7 @@ impl Owner {
             limits: settings.limits,
             sketch_params: settings.params,
             refresh_interval: profiling.interval,
-            profiler: Some(profiling.load().await?),
+            profiler: profiling.load().await?,
         })?))
     }
 
@@ -126,10 +129,13 @@ impl Owner {
         }
     }
 
-    fn router(&self) -> axum::Router {
-        match self {
-            Self::Receiver(receiver) => receiver.clone().router(),
-            Self::Server(server) => server.router(),
+    fn router(&self, settings: &Settings) -> axum::Router {
+        match (self, &settings.profiling) {
+            (Self::Receiver(receiver), _) => receiver.clone().router(),
+            (Self::Server(server), Some(p)) if !p.references.is_empty() => {
+                server.router_with_references(p.references.clone(), p.workers)
+            }
+            (Self::Server(server), _) => server.router(),
         }
     }
 
@@ -265,14 +271,17 @@ pub struct Settings {
 
 /// Validated settings for reference profiling.
 pub struct Profiling {
-    reference: PathBuf,
+    reference: Option<PathBuf>,
+    references: BTreeMap<String, PathBuf>,
     workers: NonZeroUsize,
     interval: Duration,
 }
 
 impl Profiling {
-    async fn load(&self) -> Result<Profiler> {
-        let reference = &self.reference;
+    async fn load(&self) -> Result<Option<Profiler>> {
+        let Some(reference) = &self.reference else {
+            return Ok(None);
+        };
         let path = reference.clone();
         let workers = self.workers.get();
         tokio::task::spawn_blocking(move || {
@@ -280,6 +289,7 @@ impl Profiling {
         })
         .await
         .wrap_err("reference loader task failed")?
+        .map(Some)
         .wrap_err_with(|| format!("could not load reference {}", reference.display()))
     }
 
@@ -287,7 +297,12 @@ impl Profiling {
     ///
     /// # Errors
     /// Returns an error if either the worker count or interval is zero.
-    pub fn new(reference: PathBuf, workers: usize, interval: Duration) -> Result<Self> {
+    pub fn new(
+        reference: Option<PathBuf>,
+        references: BTreeMap<String, PathBuf>,
+        workers: usize,
+        interval: Duration,
+    ) -> Result<Self> {
         if interval.is_zero() {
             return Err(eyre!(
                 "profile workers and refresh interval must be positive"
@@ -297,6 +312,7 @@ impl Profiling {
             .ok_or_else(|| eyre!("profile workers and refresh interval must be positive"))?;
         Ok(Self {
             reference,
+            references,
             workers,
             interval,
         })
@@ -355,7 +371,7 @@ async fn serve(
         () = std::future::ready(()) => {},
     };
     startup(settings, monitor.display, &listener)?;
-    let router = owner.router();
+    let router = owner.router(settings);
     let mut observations = pin!(owner.observations().fuse());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -397,7 +413,8 @@ fn startup(settings: &Settings, display: &Display, listener: &TcpListener) -> Re
         let reference = settings
             .profiling
             .as_ref()
-            .map(|profiling| profiling.reference.display().to_string());
+            .and_then(|profiling| profiling.reference.as_ref())
+            .map(|path| path.display().to_string());
         let config = settings
             .config_path
             .as_ref()
@@ -436,7 +453,10 @@ fn plain_startup(settings: &Settings, display: &Display, listener: &TcpListener)
         |profiling| {
             format!(
                 "reference={}, profile_workers={}, refresh_interval_ms={}; no durable storage",
-                profiling.reference.display(),
+                profiling
+                    .reference
+                    .as_ref()
+                    .map_or_else(|| "none".into(), |p| p.display().to_string()),
                 profiling.workers,
                 profiling.interval.as_millis()
             )
@@ -469,13 +489,31 @@ mod tests {
     #[test]
     fn profiling_requires_positive_workers_and_interval() {
         assert!(
-            super::Profiling::new("reference".into(), 0, std::time::Duration::from_secs(1))
-                .is_err()
+            super::Profiling::new(
+                Some("reference".into()),
+                std::collections::BTreeMap::new(),
+                0,
+                std::time::Duration::from_secs(1)
+            )
+            .is_err()
         );
-        assert!(super::Profiling::new("reference".into(), 1, std::time::Duration::ZERO).is_err());
         assert!(
-            super::Profiling::new("reference".into(), 1, std::time::Duration::from_millis(1))
-                .is_ok()
+            super::Profiling::new(
+                Some("reference".into()),
+                std::collections::BTreeMap::new(),
+                1,
+                std::time::Duration::ZERO
+            )
+            .is_err()
+        );
+        assert!(
+            super::Profiling::new(
+                Some("reference".into()),
+                std::collections::BTreeMap::new(),
+                1,
+                std::time::Duration::from_millis(1)
+            )
+            .is_ok()
         );
     }
 }
