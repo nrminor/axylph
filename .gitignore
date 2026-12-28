@@ -38,9 +38,16 @@
 !/src/receiver.rs
 !/src/server.rs
 !/src/session.rs
+!/src/watch.rs
+!/src/watch/
+!/src/watch/history.rs
+!/src/watch/index.rs
+!/src/watch/journal.rs
+!/src/watch/record.rs
 !/tests/
 !/tests/transfer.rs
 !/tests/ingestion_identity.rs
+!/tests/watch.rs
 !/tests/cli.rs
 !/tests/accumulation.rs
 !/tests/profiling.rs

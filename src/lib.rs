@@ -3,6 +3,9 @@
 //! Uploads share a receiver's fixed scientific parameters and duplicate history.
 //! [`Session`] adds periodic profiles; [`Receiver`] also supports sketch-only use.
 //! Neither interface retains raw reads or persists session state.
+//!
+//! On macOS and Linux, `FastqWatcher` creates and opens local upload histories.
+//! The saved run records delivery state, not the receiver's scientific state.
 
 mod client;
 mod error;
@@ -10,6 +13,8 @@ mod http;
 mod protocol;
 mod receiver;
 mod session;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod watch;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +25,12 @@ pub use receiver::{IngestionStatus, Receiver};
 pub use session::{
     Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, Session, SessionBuilder,
     SessionState,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use watch::{
+    AttemptState, FastqWatcher, FileStamp, UploadAttempt, UploadAttemptId, UploadFailure,
+    UploadPause, UploadPauseCause, UploadPauseId, UploadRecoveryAction, WatchBuilder, WatchError,
+    WatchSettings, WatchStatus,
 };
 
 /// Bounds for one decoded read batch, not the total upload.
