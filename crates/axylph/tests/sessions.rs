@@ -175,7 +175,20 @@ async fn an_outer_path_parameter_cannot_turn_start_into_handoff() -> Result<()> 
     let handoff = app
         .call(request(format!("/samples/other/sessions/{a}/handoff"))?)
         .await?;
-    ensure!(handoff.status() == StatusCode::OK && server.current().reference() == Some("B"));
+    ensure!(handoff.status() == StatusCode::OK);
+    let named = server.current();
+    let b = named.session_id().ok_or(Error::NoSession)?;
+    ensure!(named.reference() == Some("B"));
+    server.end_session(b).await?;
+
+    let idle = server.current();
+    ensure!(idle.session_id().is_none() && idle.reference().is_none());
+    ensure!(idle.snapshot().is_none());
+
+    let next = server.start_session(load("reference.syldb")?).await?;
+    let direct = server.current();
+    ensure!(direct.session_id() == Some(next) && direct.reference().is_none());
+    ensure!(named.session_id() == Some(b) && named.reference() == Some("B"));
     server.shutdown().await?;
     drop(server);
     Ok(())

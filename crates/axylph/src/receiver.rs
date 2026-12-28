@@ -24,8 +24,8 @@ use tokio::{
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
-    Error, IngestionId, Limits, Observation, ProcessedCheckpoint, ProfileSnapshot, Progress,
-    SessionId, SessionState, protocol,
+    Error, IngestionId, Limits, Observation, ProcessedCheckpoint, Progress, SessionId,
+    SessionState, observation::PublishedSession, protocol,
 };
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -266,8 +266,7 @@ impl Ingestion {
     pub(crate) fn publish_session(
         &self,
         expected: Option<SessionId>,
-        snapshot: Option<Arc<ProfileSnapshot>>,
-        reference: Option<Arc<str>>,
+        session: Option<PublishedSession>,
     ) -> Result<Arc<Observation>, Error> {
         let mut result = Err(Error::SessionBusy);
         self.observations.send_if_modified(|obs| {
@@ -275,12 +274,12 @@ impl Ingestion {
                 result = Err(error);
                 return false;
             }
-            if let Some(snapshot) = &snapshot
-                && snapshot.checkpoint() != obs.processed()
+            if let Some(checkpoint) = session.as_ref().and_then(PublishedSession::checkpoint)
+                && checkpoint != obs.processed()
             {
                 return false;
             }
-            Arc::make_mut(obs).replace_session(snapshot, reference);
+            Arc::make_mut(obs).replace_session(session);
             result = Ok(Arc::clone(obs));
             true
         });

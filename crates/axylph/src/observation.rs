@@ -255,6 +255,42 @@ pub enum SessionState {
     Stopped,
 }
 
+/// Everything retired together when an analysis ends or is replaced.
+#[derive(Clone, Debug)]
+pub struct PublishedSession {
+    id: SessionId,
+    reference: Option<Arc<str>>,
+    snapshot: Option<Arc<ProfileSnapshot>>,
+    refresh_error: Option<Arc<RefreshFailure>>,
+}
+
+impl PublishedSession {
+    fn startup(id: SessionId) -> Self {
+        Self {
+            id,
+            reference: Some(Arc::from("startup")),
+            snapshot: None,
+            refresh_error: None,
+        }
+    }
+
+    pub(crate) fn from_profile(
+        snapshot: Arc<ProfileSnapshot>,
+        reference: Option<Arc<str>>,
+    ) -> Self {
+        Self {
+            id: snapshot.session_id(),
+            reference,
+            snapshot: Some(snapshot),
+            refresh_error: None,
+        }
+    }
+
+    pub(crate) fn checkpoint(&self) -> Option<ProcessedCheckpoint> {
+        self.snapshot.as_ref().map(|snapshot| snapshot.checkpoint())
+    }
+}
+
 /// Immutable current session state, cheaply shared with observers.
 /// Current progress can be ahead of the latest successful profile's checkpoint.
 ///
@@ -265,37 +301,25 @@ pub enum SessionState {
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct Observation {
-    session_id: Option<SessionId>,
-    reference: Option<Arc<str>>,
+    session: Option<PublishedSession>,
     /// Latest fully processed prefix.
     processed: ProcessedCheckpoint,
-    /// Most recent successful calculation, possibly behind `processed`.
-    snapshot: Option<Arc<ProfileSnapshot>>,
     /// Worker and admission lifecycle.
     state: SessionState,
     /// Persistent ingestion or worker failure, if recorded.
     ingestion_error: Option<Arc<Error>>,
-    /// Most recent refresh failure since the last successful calculation.
-    refresh_error: Option<Arc<RefreshFailure>>,
     finish_outcome: Option<Result<Arc<ProfileSnapshot>, Arc<Error>>>,
 }
 
 impl Observation {
     #[inline]
-    pub(crate) fn activate(&mut self, id: SessionId, reference: Arc<str>) {
-        self.session_id = Some(id);
-        self.reference = Some(reference);
+    pub(crate) fn activate(&mut self, id: SessionId) {
+        self.session = Some(PublishedSession::startup(id));
     }
 
-    pub(crate) fn replace_session(
-        &mut self,
-        snapshot: Option<Arc<ProfileSnapshot>>,
-        reference: Option<Arc<str>>,
-    ) {
-        self.session_id = snapshot.as_ref().map(|snapshot| snapshot.session_id());
-        self.reference = reference;
-        self.snapshot = snapshot;
-        self.refresh_error = None;
+    #[inline]
+    pub(crate) fn replace_session(&mut self, session: Option<PublishedSession>) {
+        self.session = session;
     }
 
     #[inline]
@@ -317,14 +341,15 @@ impl Observation {
         &mut self,
         result: Result<Arc<ProfileSnapshot>, Arc<RefreshFailure>>,
     ) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
         match result {
             Ok(snapshot) => {
-                self.snapshot = Some(snapshot);
-                self.refresh_error = None;
+                session.snapshot = Some(snapshot);
+                session.refresh_error = None;
             },
-            Err(failure) => {
-                self.refresh_error = Some(failure);
-            },
+            Err(failure) => session.refresh_error = Some(failure),
         }
     }
 
@@ -334,8 +359,7 @@ impl Observation {
         failure: Option<&Arc<Error>>,
     ) {
         if let Some(Ok(snapshot)) = &finish {
-            self.snapshot = Some(Arc::clone(snapshot));
-            self.refresh_error = None;
+            self.record_refresh(Ok(Arc::clone(snapshot)));
         }
         self.finish_outcome = finish;
         if let Some(failure) = failure {
@@ -354,10 +378,14 @@ impl Observation {
     #[inline]
     #[must_use]
     pub const fn session_id(&self) -> Option<SessionId> {
-        self.session_id
+        match &self.session {
+            Some(session) => Some(session.id),
+            None => None,
+        }
     }
 
-    /// Operator-configured name, if this session was started from a named database.
+    /// Operator-configured name, or `"startup"` for an initial profiler.
+    /// A profiler supplied directly at runtime need not have a name.
     ///
     /// ```
     /// # fn show(view: &axylph::Observation) {
@@ -369,7 +397,7 @@ impl Observation {
     #[inline]
     #[must_use]
     pub fn reference(&self) -> Option<&str> {
-        self.reference.as_deref()
+        self.session.as_ref()?.reference.as_deref()
     }
 
     /// Current server-authoritative processed totals, not receipt totals.
@@ -397,7 +425,10 @@ impl Observation {
     #[inline]
     #[must_use]
     pub const fn snapshot(&self) -> Option<&Arc<ProfileSnapshot>> {
-        self.snapshot.as_ref()
+        match &self.session {
+            Some(session) => session.snapshot.as_ref(),
+            None => None,
+        }
     }
 
     /// Whether admission is open, draining, or stopped.
@@ -440,7 +471,10 @@ impl Observation {
     #[inline]
     #[must_use]
     pub const fn refresh_error(&self) -> Option<&Arc<RefreshFailure>> {
-        self.refresh_error.as_ref()
+        match &self.session {
+            Some(session) => session.refresh_error.as_ref(),
+            None => None,
+        }
     }
 
     /// Completed finish result, retained after shutdown. `None` means no completed

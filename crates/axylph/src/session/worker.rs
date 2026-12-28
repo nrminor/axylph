@@ -20,6 +20,7 @@ use tokio::{
 
 use crate::{
     Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId,
+    observation::PublishedSession,
     receiver::{CloseReason, Ingestion, ProfileCapture},
 };
 
@@ -231,7 +232,7 @@ impl Worker {
             .map(|profiler| Analysis::new(profiler, params))
             .transpose()?;
         if let Some(analysis) = &current {
-            ingestion.update_observation(|obs| obs.activate(analysis.id, Arc::from("startup")));
+            ingestion.update_observation(|obs| obs.activate(analysis.id));
         }
 
         Ok(Self {
@@ -325,7 +326,7 @@ impl Worker {
         sample.check_change(expected)?;
         let (profiler, reference) = match change {
             Change::End(_) => {
-                let published = sample.publish_session(expected, None, None)?;
+                let published = sample.publish_session(expected, None)?;
                 self.current = None;
                 return Ok(published);
             },
@@ -349,7 +350,8 @@ impl Worker {
         let mut cadence = RefreshCadence::new(self.cadence.interval);
         cadence.after_attempt(Some(input.started_at))?;
 
-        let published = sample.publish_session(expected, Some(snapshot), reference)?;
+        let session = PublishedSession::from_profile(snapshot, reference);
+        let published = sample.publish_session(expected, Some(session))?;
         self.current = Some(next);
         self.cadence = cadence;
         Ok(published)
