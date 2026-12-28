@@ -28,7 +28,27 @@ pub struct Prefix {
 }
 
 #[track_caller]
-fn wire_number(value: &Value) -> f64 {
+pub fn pinned_field<'a>(row: &'a BTreeMap<String, String>, field: &str) -> &'a str {
+    row.get(field)
+        .ok_or(field)
+        .expect("pinned CLI row must contain the requested column")
+}
+
+#[track_caller]
+pub fn wire_field<'a>(object: &'a Value, field: &str) -> &'a Value {
+    object
+        .get(field)
+        .ok_or(field)
+        .expect("wire JSON must contain the requested field")
+}
+
+#[track_caller]
+fn wire_number(object: &Value, field: &str) -> f64 {
+    number(wire_field(object, field))
+}
+
+#[track_caller]
+fn number(value: &Value) -> f64 {
     let number = value
         .as_f64()
         .expect("wire scientific value must be a JSON number");
@@ -38,47 +58,49 @@ fn wire_number(value: &Value) -> f64 {
 
 #[track_caller]
 pub fn assert_wire_profile(profile: &Value, expected: &Prefix) {
-    assert_eq!(profile["sample_name"], "synthetic-sample");
+    assert_eq!(wire_field(profile, "sample_name"), "synthetic-sample");
     assert_eq!(
-        profile["options"],
-        json!({
+        wire_field(profile, "options"),
+        &json!({
             "minimum_ani_percent": 95.0, "min_contain": 7, "min_number_kmers": 10.0,
             "confidence_intervals": true, "mode": "relative_abundance", "read_identity_percent": null
         })
     );
-    let rows = profile["rows"]
+    let rows = wire_field(profile, "rows")
         .as_array()
         .expect("profile rows must be an array");
     assert_eq!(rows.len(), expected.rows.len());
     for expected in &expected.rows {
+        let genome = pinned_field(expected, "Genome_file");
+        let contig = pinned_field(expected, "Contig_name");
         let row = rows
             .iter()
             .find(|row| {
-                row["genome_name"] == expected["Genome_file"]
-                    && row["contig_name"] == expected["Contig_name"]
+                row.get("genome_name").and_then(Value::as_str) == Some(genome)
+                    && row.get("contig_name").and_then(Value::as_str) == Some(contig)
             })
             .expect("wire profile must contain every independently pinned row");
         // The independent CLI oracle pins precision, not every unrounded digit.
         for (name, actual, exponent) in [
             (
                 "Adjusted_ANI",
-                wire_number(&row["adjusted_ani_fraction"]).min(1.0) * 100.0,
+                wire_number(row, "adjusted_ani_fraction").min(1.0) * 100.0,
                 -2,
             ),
             (
                 "Naive_ANI",
-                wire_number(&row["naive_ani_fraction"]) * 100.0,
+                wire_number(row, "naive_ani_fraction") * 100.0,
                 -2,
             ),
-            ("Eff_cov", wire_number(&row["effective_coverage"]), -3),
-            ("Mean_cov_geq1", wire_number(&row["mean_coverage"]), -3),
+            ("Eff_cov", wire_number(row, "effective_coverage"), -3),
+            ("Mean_cov_geq1", wire_number(row, "mean_coverage"), -3),
             (
                 "Taxonomic_abundance",
-                wire_number(&row["taxonomic_abundance_percent"]),
+                wire_number(row, "taxonomic_abundance_percent"),
                 -4,
             ),
         ] {
-            let pinned: f64 = expected[name]
+            let pinned: f64 = pinned_field(expected, name)
                 .parse()
                 .expect("the pinned profile value must be numeric");
             let tolerance = 0.5_f64.mul_add(10_f64.powi(exponent), 1e-12);
@@ -88,44 +110,48 @@ pub fn assert_wire_profile(profile: &Value, expected: &Prefix) {
             );
         }
         assert_eq!(
-            wire_number(&row["median_coverage"]),
-            expected["Median_cov"]
+            wire_number(row, "median_coverage"),
+            pinned_field(expected, "Median_cov")
                 .parse::<f64>()
                 .expect("the pinned median coverage must be numeric")
         );
-        let (contained, sampled) = expected["Containment_ind"]
+        let (contained, sampled) = pinned_field(expected, "Containment_ind")
             .split_once('/')
             .expect("the pinned containment must be a contained/sampled pair");
         assert_eq!(
-            row["containment"],
-            json!({"contained": contained, "sampled": sampled})
+            wire_field(row, "containment"),
+            &json!({"contained": contained, "sampled": sampled})
         );
-        assert_eq!(row["kmers_reassigned"], expected["kmers_reassigned"]);
-        assert_eq!(row["adjustment"]["kind"], "lambda");
         assert_eq!(
-            format!("{:.3}", wire_number(&row["adjustment"]["value"])),
-            expected["Eff_lambda"]
+            wire_field(row, "kmers_reassigned"),
+            pinned_field(expected, "kmers_reassigned")
         );
-        assert_eq!(row["sequence_estimate"]["kind"], "percent");
+        let adjustment = wire_field(row, "adjustment");
+        assert_eq!(wire_field(adjustment, "kind"), "lambda");
         assert_eq!(
-            format!("{:.4}", wire_number(&row["sequence_estimate"]["value"])),
-            expected["Sequence_abundance"]
+            format!("{:.3}", wire_number(adjustment, "value")),
+            pinned_field(expected, "Eff_lambda")
+        );
+        let sequence_estimate = wire_field(row, "sequence_estimate");
+        assert_eq!(wire_field(sequence_estimate, "kind"), "percent");
+        assert_eq!(
+            format!("{:.4}", wire_number(sequence_estimate, "value")),
+            pinned_field(expected, "Sequence_abundance")
         );
         for (field, name, scale) in [
             ("ani_interval_fraction", "ANI_5-95_percentile", 100.0),
             ("lambda_interval", "Lambda_5-95_percentile", 1.0),
         ] {
-            let interval = row[field]
+            let interval = wire_field(row, field)
                 .as_array()
                 .expect("prefix-23 oracle has confidence intervals");
-            assert_eq!(interval.len(), 2);
+            let [low, high]: &[Value; 2] = interval
+                .as_slice()
+                .try_into()
+                .expect("the wire confidence interval must have two bounds");
             assert_eq!(
-                format!(
-                    "{:.2}-{:.2}",
-                    wire_number(&interval[0]) * scale,
-                    wire_number(&interval[1]) * scale
-                ),
-                expected[name]
+                format!("{:.2}-{:.2}", number(low) * scale, number(high) * scale),
+                pinned_field(expected, name)
             );
         }
     }

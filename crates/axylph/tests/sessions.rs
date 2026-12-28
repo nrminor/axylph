@@ -1,8 +1,6 @@
 //! Session construction and the lifetime of one sample across distinct analyses.
-use std::{
-    collections::BTreeMap, fmt::Write, io::Cursor, mem::DropGuard, num::NonZeroUsize, path::Path,
-    sync::Arc, time::Duration,
-};
+use core::{fmt::Write, future, mem::DropGuard, num::NonZeroUsize, time::Duration};
+use std::{collections::BTreeMap, io::Cursor, path::Path, sync::Arc};
 
 use axylph::{
     Client, Error, Limits, ProfileSnapshot, Server, ServerSettings, Session, SessionBuilder,
@@ -98,7 +96,7 @@ async fn keeping_the_router_does_not_keep_the_owner_alive() -> Result<()> {
     let views = server.observe();
     drop(server);
     let stopped = views.any(|view| {
-        std::future::ready(view.state() == SessionState::Stopped && view.finish_outcome().is_none())
+        future::ready(view.state() == SessionState::Stopped && view.finish_outcome().is_none())
     });
     ensure!(timeout(Duration::from_secs(5), stopped).await?);
     drop(router);
@@ -122,13 +120,34 @@ fn input() -> Result<Cursor<Vec<u8>>> {
 // Pinned fixture plus the b.fa-only subset (b.syldb). The two expectations
 // are standalone Sylph 1.0.0 results for the same first 23 reads, not filters
 // on a combined result. Removing a.fa changes which markers b.fa can claim.
-fn check(
-    snapshot: &ProfileSnapshot,
-    name: &str,
+struct PinnedHit {
+    name: &'static str,
     containment: (usize, usize),
-    ani: &str,
-    coverage: &str,
-) -> Result<()> {
+    ani: &'static str,
+    coverage: &'static str,
+}
+
+const FIRST_HIT: PinnedHit = PinnedHit {
+    name: "a.fa",
+    containment: (164, 167),
+    ani: "99.94",
+    coverage: "1.037",
+};
+
+const SECOND_HIT: PinnedHit = PinnedHit {
+    name: "b.fa",
+    containment: (45, 207),
+    ani: "95.20",
+    coverage: "0.727",
+};
+
+fn check(snapshot: &ProfileSnapshot, expected: &PinnedHit) -> Result<()> {
+    let PinnedHit {
+        name,
+        containment,
+        ani,
+        coverage,
+    } = *expected;
     let [row] = snapshot.profile().rows.as_slice() else {
         bail!("expected one independent hit for {name}")
     };
@@ -223,7 +242,7 @@ async fn a_handoff_preserves_evidence_and_does_not_retarget_a_saved_profile() ->
             .cloned()
             .ok_or_else(|| eyre!("missing A"))?;
         ensure!(first.session_id() == a);
-        check(&first, "a.fa", (164, 167), "99.94", "1.037")?;
+        check(&first, &FIRST_HIT)?;
         incompatible_handoffs(&server, &first).await?;
         ensure!(matches!(
             server.start_session(load("b.syldb")?).await,
@@ -237,7 +256,7 @@ async fn a_handoff_preserves_evidence_and_does_not_retarget_a_saved_profile() ->
             .cloned()
             .ok_or_else(|| eyre!("missing B"))?;
         ensure!(second.session_id() == b);
-        check(&second, "b.fa", (45, 207), "95.20", "0.727")?;
+        check(&second, &SECOND_HIT)?;
         ensure!(matches!(
             server.end_session(a).await,
             Err(Error::SessionConflict)
@@ -262,7 +281,7 @@ async fn a_handoff_preserves_evidence_and_does_not_retarget_a_saved_profile() ->
             Err(Error::SessionClosed)
         ));
         ensure!(Arc::ptr_eq(&server.finish().await?, &end));
-        check(&first, "a.fa", (164, 167), "99.94", "1.037")?;
+        check(&first, &FIRST_HIT)?;
         Ok::<_, color_eyre::Report>(())
     })
     .await;
@@ -289,7 +308,7 @@ async fn dropping_the_waiter_does_not_cancel_an_admitted_handoff() -> Result<()>
         Some(Err(Error::SessionBusy))
     ));
     let replacement = server.observe().any(|view| {
-        std::future::ready(
+        future::ready(
             view.snapshot()
                 .is_some_and(|s| s.session_id() != a && view.session_id() == Some(s.session_id())),
         )

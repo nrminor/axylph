@@ -2,7 +2,8 @@
 
 #![cfg(test)]
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use core::{net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow_array::{BinaryArray, RecordBatch};
 use arrow_flight::{FlightClient, encode::FlightDataEncoderBuilder, error::FlightError};
@@ -212,9 +213,17 @@ async fn preserves_sketch_state_and_running_mean_across_uploads() {
             for (range, prefix, reads, bases) in
                 [(0..2, 1, 2, 85), (2..4, 3, 2, 131), (4..5, 4, 1, 66)]
             {
-                assert_upload(address, &case.reads[range], reads, bases).await;
+                let batch = case
+                    .reads
+                    .get(range)
+                    .expect("fixture must contain the batch reads");
+                let expected = case
+                    .prefixes
+                    .get(prefix)
+                    .expect("fixture must contain the cumulative sketch");
+                assert_upload(address, batch, reads, bases).await;
                 for _ in 0..2 {
-                    assert_eq!(sketch(&receiver).await, case.prefixes[prefix]);
+                    assert_eq!(&sketch(&receiver).await, expected);
                 }
             }
             server.abort();
@@ -250,12 +259,23 @@ async fn preserves_accepted_prefix_and_releases_upload_after_disconnect() {
         let case = deduplicated_case();
         let (receiver, address, server) = serve(&case).await;
 
+        let (prefix_reads, remaining_reads) = case
+            .reads
+            .split_at_checked(4)
+            .expect("fixture must contain the four-read prefix");
+        let prefix = case
+            .prefixes
+            .get(3)
+            .expect("fixture must contain the four-read sketch");
+        let complete = case
+            .prefixes
+            .get(4)
+            .expect("fixture must contain the five-read sketch");
+
         let (relay_address, connection) = relay(address).await;
         let (sender, input) = mpsc::channel(1);
         sender
-            .send(Ok(
-                batch(&case.reads[..4]).expect("encode the four-read prefix")
-            ))
+            .send(Ok(batch(prefix_reads).expect("encode the four-read prefix")))
             .await
             .expect("queue the prefix before opening the upload");
         let mut client = connect(relay_address)
@@ -280,14 +300,14 @@ async fn preserves_accepted_prefix_and_releases_upload_after_disconnect() {
                 complete: false
             }
         );
-        assert_eq!(sketch(&receiver).await, case.prefixes[3]);
+        assert_eq!(&sketch(&receiver).await, prefix);
 
         let mut competing = connect(address)
             .await
             .expect("connect the competing client");
         let error = competing
             .do_put(FlightDataEncoderBuilder::new().build(stream::iter([Ok(
-                batch(&case.reads[4..]).expect("encode the competing batch"),
+                batch(remaining_reads).expect("encode the competing batch"),
             )])))
             .await
             .err()
@@ -323,10 +343,10 @@ async fn preserves_accepted_prefix_and_releases_upload_after_disconnect() {
             }]
         );
         drop(sender);
-        assert_eq!(sketch(&receiver).await, case.prefixes[3]);
+        assert_eq!(&sketch(&receiver).await, prefix);
 
-        assert_upload(address, &case.reads[4..], 1, 66).await;
-        assert_eq!(sketch(&receiver).await, case.prefixes[4]);
+        assert_upload(address, remaining_reads, 1, 66).await;
+        assert_eq!(&sketch(&receiver).await, complete);
         server.abort();
         let _ = server.await;
     })
@@ -338,6 +358,14 @@ async fn preserves_accepted_prefix_and_releases_upload_after_disconnect() {
 async fn rejects_an_invalid_batch_without_mutating_the_accepted_prefix() {
     timeout(Duration::from_secs(20), async {
         let case = deduplicated_case();
+        let [first, second] = case
+            .reads
+            .first_chunk()
+            .expect("fixture must contain two reads");
+        let [first_prefix, second_prefix] = case
+            .prefixes
+            .first_chunk()
+            .expect("fixture must contain the one- and two-read sketches");
         let (receiver, address, server) = serve(&case).await;
         let mut client = connect(address)
             .await
@@ -345,8 +373,8 @@ async fn rejects_an_invalid_batch_without_mutating_the_accepted_prefix() {
         let mut responses = client
             .do_put(
                 FlightDataEncoderBuilder::new().build(stream::iter([
-                    Ok(batch(&case.reads[..1]).expect("encode the valid prefix")),
-                    Ok(batch(&[case.reads[1].clone(), "ACGZ".to_owned()])
+                    Ok(batch(core::slice::from_ref(first)).expect("encode the valid prefix")),
+                    Ok(batch(&[second.clone(), "ACGZ".to_owned()])
                         .expect("encode a batch with an invalid second sequence")),
                 ])),
             )
@@ -374,10 +402,10 @@ async fn rejects_an_invalid_batch_without_mutating_the_accepted_prefix() {
             .expect_err("the receiver must reject the entire invalid batch");
         assert_eq!(Status::from(error).code(), Code::InvalidArgument);
         assert!(responses.next().await.is_none());
-        assert_eq!(sketch(&receiver).await, case.prefixes[0]);
+        assert_eq!(&sketch(&receiver).await, first_prefix);
 
-        assert_upload(address, &case.reads[1..2], 1, 65).await;
-        assert_eq!(sketch(&receiver).await, case.prefixes[1]);
+        assert_upload(address, core::slice::from_ref(second), 1, 65).await;
+        assert_eq!(&sketch(&receiver).await, second_prefix);
         server.abort();
         let _ = server.await;
     })

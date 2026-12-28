@@ -1,8 +1,7 @@
 //! Receiver identity discovery and fail-closed upload admission over real Flight.
 
-use std::{
-    collections::HashMap, future::Future, io::Cursor, path::Path, sync::Arc, time::Duration,
-};
+use core::{future::Future, time::Duration};
+use std::{collections::HashMap, io::Cursor, path::Path, sync::Arc};
 
 use arrow_array::{BinaryArray, RecordBatch};
 use arrow_flight::{

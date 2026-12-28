@@ -2,14 +2,14 @@
 
 #![cfg(test)]
 
+use core::{
+    error::Error as StdError, fmt::Write as _, net::SocketAddr, panic::AssertUnwindSafe,
+    time::Duration,
+};
 use std::{
     collections::HashMap,
-    fmt::Write as _,
     io::{self, Cursor, Read, Write},
-    net::SocketAddr,
-    panic::AssertUnwindSafe,
     sync::{Arc, mpsc},
-    time::Duration,
 };
 
 use arrow_array::{BinaryArray, RecordBatch};
@@ -17,6 +17,7 @@ use arrow_flight::{FlightClient, encode::FlightDataEncoderBuilder};
 use arrow_schema::{DataType, Field, Schema};
 use axum::{Router, body::Body, http::Response, routing::post};
 use axylph::{Client, Error, IngestionStatus, Limits, ProcessedCheckpoint, Progress, Receiver};
+use color_eyre::eyre::eyre;
 use flate2::{Compression, write::GzEncoder};
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::Deserialize;
@@ -189,28 +190,50 @@ async fn closes_and_drains_processed_flight_input_without_waiting_for_producer_e
     }));
     let outcome = AssertUnwindSafe(timeout(Duration::from_secs(10), async {
         assert_ingestion_status(receiver.ingestion_status(), 0, 0);
-        let ((), progress) = timeout(Duration::from_secs(5), async { tokio::select! {
-            ready = async { tokio::try_join!(blocked_input, accepted) } =>
-                ready.expect("reader must block and Flight must acknowledge processing"),
-            result = &mut upload => panic!("upload ended before producer EOF was released: {result:?}"),
-        }}).await.expect("blocked producer must receive its 23-read processing receipt");
-        assert_eq!(progress, Progress { reads: 23, bases: 11_730, complete: false });
+        let wait_for_processing = async {
+            tokio::select! {
+                ready = async { tokio::try_join!(blocked_input, accepted) } =>
+                    Ok(ready.expect("reader must block and Flight must acknowledge processing")),
+                result = &mut upload =>
+                    Err(eyre!("upload ended before producer EOF was released: {result:?}")),
+            }
+        };
+        let ((), progress) = timeout(Duration::from_secs(5), wait_for_processing)
+            .await
+            .expect("blocked producer must receive its 23-read processing receipt")
+            .expect("upload must remain open while the producer is blocked");
+        assert_eq!(
+            progress,
+            Progress {
+                reads: 23,
+                bases: 11_730,
+                complete: false
+            }
+        );
         let accepted_status: IngestionStatus = receiver.ingestion_status();
         assert_ingestion_status(receiver.ingestion_status(), 23, 11_730);
         // Keep both the upload future and the EOF gate alive throughout closure.
-        timeout(Duration::from_secs(2), receiver.close_and_drain()).await
+        timeout(Duration::from_secs(2), receiver.close_and_drain())
+            .await
             .expect("receiver drain must not wait for producer EOF");
         assert_ingestion_status(receiver.ingestion_status(), 23, 11_730);
-        let rejected = client.send(Cursor::new(b"@new\nACGT\n+\nIIII\n"), |_| {}).await
+        let rejected = client
+            .send(Cursor::new(b"@new\nACGT\n+\nIIII\n"), |_| {})
+            .await
             .expect_err("closed receiver must reject a new upload");
-        assert!(matches!(rejected,
+        assert!(
+            matches!(rejected,
             Error::Flight(arrow_flight::error::FlightError::Tonic(ref status))
-                if status.code() == Code::Unavailable), "closed admission: {rejected:?}");
+                if status.code() == Code::Unavailable),
+            "closed admission: {rejected:?}"
+        );
         receiver.clone().close_and_drain().await;
         receiver.close_and_drain().await;
         assert_ingestion_status(receiver.ingestion_status(), 23, 11_730);
         assert_ingestion_status(accepted_status, 23, 11_730);
-    })).catch_unwind().await;
+    }))
+    .catch_unwind()
+    .await;
 
     // Cancel before releasing EOF so the lookahead cannot become another batch.
     // Always release the blocking reader, even after assertions or timeouts.
@@ -300,7 +323,7 @@ async fn dropping_send_releases_admission_before_blocked_input_and_preserves_pre
             }
         })
         .await;
-        Ok::<_, Box<dyn std::error::Error>>((progress, prefix, admission))
+        Ok::<_, Box<dyn StdError>>((progress, prefix, admission))
     }
     .await;
 

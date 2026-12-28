@@ -6,11 +6,11 @@
 
 #![cfg(test)]
 
-use std::{
-    fmt::Write, io::Cursor, net::SocketAddr, panic::AssertUnwindSafe, path::Path, time::Duration,
-};
+use core::{fmt::Write, net::SocketAddr, panic::AssertUnwindSafe, str, time::Duration};
+use std::{io::Cursor, path::Path};
 
 use axylph::{Client, Limits, Session, SessionBuilder};
+use color_eyre::eyre::{Result as TestResult, bail};
 use futures_util::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{
@@ -35,7 +35,7 @@ use tokio::{
 #[path = "support/profile_oracle.rs"]
 mod profile_oracle;
 
-use profile_oracle::{Fixture, Prefix, assert_wire_profile};
+use profile_oracle::{Fixture, Prefix, assert_wire_profile, pinned_field, wire_field};
 
 fn profile_fixture() -> (SessionBuilder, String, Prefix) {
     let fixture: Fixture = serde_json::from_str(include_str!("fixtures/profile/default.json"))
@@ -232,13 +232,12 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
     assert_eq!(profile.options, ProfileOptions::default());
     assert_eq!(profile.rows.len(), expected.rows.len());
     for expected in &expected.rows {
+        let genome = pinned_field(expected, "Genome_file");
+        let contig = pinned_field(expected, "Contig_name");
         let row = profile
             .rows
             .iter()
-            .find(|row| {
-                row.genome_name == expected["Genome_file"]
-                    && row.contig_name == expected["Contig_name"]
-            })
+            .find(|row| row.genome_name == genome && row.contig_name == contig)
             .expect("the profile must include each pinned genome and contig");
         for (name, actual, exponent) in [
             ("Adjusted_ANI", row.adjusted_ani.min(1.0) * 100.0, -2),
@@ -247,7 +246,7 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
             ("Mean_cov_geq1", row.mean_coverage, -3),
             ("Taxonomic_abundance", row.taxonomic_abundance_percent, -4),
         ] {
-            let pinned: f64 = expected[name]
+            let pinned: f64 = pinned_field(expected, name)
                 .parse()
                 .expect("the pinned profile value must be numeric");
             let tolerance = 0.5_f64.mul_add(10_f64.powi(exponent), 1e-12);
@@ -259,39 +258,46 @@ fn assert_profile(profile: &Profile, expected: &Prefix) {
         assert!(row.adjusted_ani.is_finite());
         assert_eq!(
             row.median_coverage,
-            expected["Median_cov"]
+            pinned_field(expected, "Median_cov")
                 .parse::<f64>()
                 .expect("the pinned median coverage must be numeric")
         );
         assert_eq!(
             format!("{}/{}", row.containment.0, row.containment.1),
-            expected["Containment_ind"]
+            pinned_field(expected, "Containment_ind")
         );
         assert_eq!(
             row.kmers_reassigned.to_string(),
-            expected["kmers_reassigned"]
+            pinned_field(expected, "kmers_reassigned")
         );
-        let SequenceEstimate::Percent(abundance) = row.sequence_estimate else {
-            panic!("relative-abundance profiling must report percentages");
-        };
-        assert_eq!(format!("{abundance:.4}"), expected["Sequence_abundance"]);
-        let AdjustStatus::Lambda(lambda) = row.adjustment else {
-            panic!("prefix-23 oracle has a numeric lambda");
-        };
-        assert_eq!(format!("{lambda:.3}"), expected["Eff_lambda"]);
+        let abundance = match row.sequence_estimate {
+            SequenceEstimate::Percent(abundance) => Some(abundance),
+            SequenceEstimate::EstimatedReadCount(_) => None,
+        }
+        .expect("relative-abundance profiling must report percentages");
+        assert_eq!(
+            format!("{abundance:.4}"),
+            pinned_field(expected, "Sequence_abundance")
+        );
+        let lambda = match row.adjustment {
+            AdjustStatus::Lambda(lambda) => Some(lambda),
+            _ => None,
+        }
+        .expect("prefix-23 oracle requires a numeric lambda");
+        assert_eq!(format!("{lambda:.3}"), pinned_field(expected, "Eff_lambda"));
         let (ani_low, ani_high) = row
             .ani_interval
             .expect("the fixture row must include an ANI interval");
         assert_eq!(
             format!("{:.2}-{:.2}", ani_low * 100.0, ani_high * 100.0),
-            expected["ANI_5-95_percentile"]
+            pinned_field(expected, "ANI_5-95_percentile")
         );
         let (lambda_low, lambda_high) = row
             .lambda_interval
             .expect("the fixture row must include a lambda interval");
         assert_eq!(
             format!("{lambda_low:.2}-{lambda_high:.2}"),
-            expected["Lambda_5-95_percentile"]
+            pinned_field(expected, "Lambda_5-95_percentile")
         );
     }
 }
@@ -333,7 +339,9 @@ async fn events_publish_initial_state_then_an_independently_verified_profile() {
             .send_request(request)
             .await
             .expect("subscribe to profile events");
-        assert_sse_journey(response, address, input, &expected).await;
+        assert_sse_journey(response, address, input, &expected)
+            .await
+            .expect("SSE must publish the prefix-23 snapshot within the event budget");
     }))
     .catch_unwind()
     .await;
@@ -471,6 +479,22 @@ async fn http_finish_returns_and_retains_an_independently_verified_terminal_prof
     }
 }
 
+#[track_caller]
+fn assert_finish_headers(headers: &hyper::HeaderMap) {
+    assert_eq!(
+        headers
+            .get("content-type")
+            .expect("finish response must include content-type"),
+        "application/json"
+    );
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .expect("finish response must include cache-control"),
+        "no-store"
+    );
+}
+
 async fn assert_invalid_finish_requests(
     sender: &mut http1::SendRequest<Full<Bytes>>,
     address: SocketAddr,
@@ -501,8 +525,7 @@ async fn assert_invalid_finish_requests(
             response.status().is_client_error(),
             "invalid finish input accepted: {body:?}"
         );
-        assert_eq!(response.headers()["content-type"], "application/json");
-        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_finish_headers(response.headers());
         let bytes = response
             .into_body()
             .collect()
@@ -511,9 +534,10 @@ async fn assert_invalid_finish_requests(
             .to_bytes();
         let error: Value = serde_json::from_slice(&bytes)
             .expect("invalid finish response must use the JSON error envelope");
-        assert_eq!(error["error"]["code"], "invalid_finish_request");
+        let error = wire_field(&error, "error");
+        assert_eq!(wire_field(error, "code"), "invalid_finish_request");
         assert_ne!(
-            error["error"]["message"]
+            wire_field(error, "message")
                 .as_str()
                 .expect("invalid finish error must have a message"),
             ""
@@ -568,8 +592,7 @@ async fn assert_http_finish_journey(
             StatusCode::OK,
             "POST /finish must succeed"
         );
-        assert_eq!(response.headers()["content-type"], "application/json");
-        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_finish_headers(response.headers());
         let bytes = response
             .into_body()
             .collect()
@@ -578,9 +601,10 @@ async fn assert_http_finish_journey(
             .to_bytes();
         let snapshot: Value =
             serde_json::from_slice(&bytes).expect("finish response must be a full JSON snapshot");
-        assert_eq!(snapshot["status"], terminal_status);
-        assert_eq!(snapshot["profile"]["checkpoint"], checkpoint);
-        assert_wire_profile(&snapshot["profile"], expected);
+        let profile = wire_field(&snapshot, "profile");
+        assert_eq!(wire_field(&snapshot, "status"), &terminal_status);
+        assert_eq!(wire_field(profile, "checkpoint"), &checkpoint);
+        assert_wire_profile(profile, expected);
         if let Some(previous) = &retained {
             assert_eq!(
                 &snapshot, previous,
@@ -599,12 +623,21 @@ async fn assert_http_finish_journey(
         .await
         .expect("listener must still serve events after repeated finish");
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .expect("response must include content-type"),
+        "text/event-stream"
+    );
     let mut events = SseReader {
         body: response.into_body(),
         pending: Vec::new(),
     };
-    let (name, terminal) = events.next().await;
+    let (name, terminal) = events
+        .next()
+        .await
+        .expect("read the retained terminal SSE event");
     assert_eq!(name, "snapshot");
     assert_eq!(Some(&terminal), retained.as_ref());
 }
@@ -614,20 +647,26 @@ async fn assert_sse_journey(
     address: SocketAddr,
     input: String,
     expected: &Prefix,
-) {
+) -> TestResult<()> {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.version(), hyper::Version::HTTP_11);
-    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .expect("response must include content-type"),
+        "text/event-stream"
+    );
     let mut events = SseReader {
         body: response.into_body(),
         pending: Vec::new(),
     };
-    let (name, initial) = events.next().await;
+    let (name, initial) = events.next().await?;
     assert_eq!(name, "snapshot");
     assert_eq!(initial.get("profile"), Some(&Value::Null));
     assert_eq!(
-        initial["status"],
-        json!({
+        wire_field(&initial, "status"),
+        &json!({
             "sample_name": "synthetic-sample", "state": "open",
             "processed": {"reads": "0", "bases": "0"}, "profile_checkpoint": null,
             "ingestion_error": null, "refresh_error": null, "finish": null
@@ -641,32 +680,39 @@ async fn assert_sse_journey(
         .expect("upload the fixture after receiving the initial snapshot");
     assert!(receipt.complete);
     for _ in 0..128 {
-        let (name, snapshot) = events.next().await;
+        let (name, snapshot) = events.next().await?;
         assert!(
             name == "status" || name == "snapshot",
             "unexpected event: {name}"
         );
-        if name == "status" || snapshot["profile"].is_null() {
+        if name == "status" {
             continue;
         }
-        let profile = &snapshot["profile"];
-        if profile["checkpoint"]["reads"] != "23" {
+        let Some(profile) = snapshot.get("profile").filter(|profile| !profile.is_null()) else {
+            continue;
+        };
+        if profile
+            .get("checkpoint")
+            .and_then(|checkpoint| checkpoint.get("reads"))
+            .and_then(Value::as_str)
+            != Some("23")
+        {
             continue;
         }
         let checkpoint = json!({"reads": "23", "bases": "11730"});
-        assert_eq!(profile["checkpoint"], checkpoint);
+        assert_eq!(wire_field(profile, "checkpoint"), &checkpoint);
         assert_eq!(
-            snapshot["status"],
-            json!({
+            wire_field(&snapshot, "status"),
+            &json!({
                 "sample_name": "synthetic-sample", "state": "open",
                 "processed": checkpoint, "profile_checkpoint": checkpoint,
                 "ingestion_error": null, "refresh_error": null, "finish": null
             })
         );
         assert_wire_profile(profile, expected);
-        return;
+        return Ok(());
     }
-    panic!("no prefix-23 snapshot within 128 SSE events");
+    bail!("no prefix-23 snapshot within 128 SSE events");
 }
 
 struct SseReader {
@@ -675,22 +721,22 @@ struct SseReader {
 }
 
 impl SseReader {
-    async fn next(&mut self) -> (String, Value) {
+    async fn next(&mut self) -> TestResult<(String, Value)> {
         let mut event = String::from("message");
         let mut data = String::new();
         // Bound both incoming frames and line parsing; a body frame is not an SSE event.
         for _ in 0..8192 {
             if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
                 let bytes: Vec<_> = self.pending.drain(..=end).collect();
-                let line = std::str::from_utf8(&bytes)
+                let line = str::from_utf8(&bytes)
                     .expect("SSE lines must be UTF-8")
                     .trim_end_matches(['\r', '\n']);
                 if line.is_empty() {
                     if !data.is_empty() {
-                        return (
+                        return Ok((
                             event,
                             serde_json::from_str(&data).expect("SSE data must be JSON"),
-                        );
+                        ));
                     }
                     event = String::from("message");
                     continue;
@@ -728,6 +774,6 @@ impl SseReader {
                 }
             }
         }
-        panic!("SSE event exceeded bounded frame/line budget");
+        bail!("SSE event exceeded bounded frame/line budget");
     }
 }
