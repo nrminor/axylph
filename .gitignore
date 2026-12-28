@@ -53,6 +53,7 @@
 !/tests/cli.rs
 !/tests/accumulation.rs
 !/tests/profiling.rs
+!/tests/sessions.rs
 !/tests/support/
 !/tests/support/cli_process.rs
 !/tests/support/watch_cli.rs

@@ -167,7 +167,10 @@ impl Observation {
 /// use sylph::profile::Profiler;
 ///
 /// async fn analyze(profiler: Profiler) -> Result<(), Arc<Error>> {
-///     let session = Session::builder("sample", profiler).start()?;
+///     let session = Session::builder()
+///         .sample_name("sample")
+///         .profiler(profiler)
+///         .start()?;
 ///     let _router = session.router();
 ///     // Serve the router and upload reads before requesting finality.
 ///     let final_profile = session.finish().await?;
@@ -207,15 +210,9 @@ impl FinishHandle {
 
 impl Session {
     /// Configure a fresh sample with sylph's defaults and one-second capture-start spacing.
-    /// The supplied profiler already owns its references, options, and worker pool.
-    pub fn builder(sample_name: impl Into<String>, profiler: Profiler) -> SessionBuilder {
-        SessionBuilder {
-            sample_name: sample_name.into(),
-            profiler,
-            limits: Limits::default(),
-            sketch_params: SketchParams::default(),
-            refresh_interval: Duration::from_secs(1),
-        }
+    /// Supply a sample name and a profiler before starting.
+    pub fn builder() -> SessionBuilder {
+        SessionBuilder::default()
     }
 
     /// Start periodic profiling with fully explicit settings on the caller's Tokio runtime.
@@ -384,14 +381,36 @@ pub fn observations(
 /// Whole-value and individual setters modify one configuration; later calls win.
 #[must_use]
 pub struct SessionBuilder {
-    sample_name: String,
-    profiler: Profiler,
+    sample_name: Option<String>,
+    profiler: Option<Profiler>,
     limits: Limits,
     sketch_params: SketchParams,
     refresh_interval: Duration,
 }
 
+impl Default for SessionBuilder {
+    fn default() -> Self {
+        Self {
+            sample_name: None,
+            profiler: None,
+            limits: Limits::default(),
+            sketch_params: SketchParams::default(),
+            refresh_interval: Duration::from_secs(1),
+        }
+    }
+}
+
 impl SessionBuilder {
+    /// Label the one sample accumulated by this session (required).
+    pub fn sample_name(mut self, name: impl Into<String>) -> Self {
+        self.sample_name = Some(name.into());
+        self
+    }
+    /// Supply the session's fixed reference collection, scientific options and pool (required).
+    pub fn profiler(mut self, profiler: Profiler) -> Self {
+        self.profiler = Some(profiler);
+        self
+    }
     /// Replace decoded per-batch limits (default [`Limits::default`]).
     pub const fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
@@ -427,13 +446,13 @@ impl SessionBuilder {
     /// Validate the final configuration and start a fresh session.
     ///
     /// # Errors
-    /// Returns the same configuration/runtime errors as [`Session::start`].
+    /// Rejects a missing name or profiler, and reports errors from [`Session::start`].
     pub fn start(self) -> Result<Session, Error> {
         Session::start(
             self.limits,
-            self.sample_name,
+            self.sample_name.ok_or(Error::MissingSampleName)?,
             self.sketch_params,
-            self.profiler,
+            self.profiler.ok_or(Error::MissingProfiler)?,
             self.refresh_interval,
         )
     }

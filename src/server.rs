@@ -76,7 +76,9 @@ impl Owner {
             .wrap_err_with(|| {
                 format!("could not load reference {}", profiling.reference.display())
             })?;
-            let session = Session::builder(&settings.sample, profiler)
+            let session = Session::builder()
+                .sample_name(&settings.sample)
+                .profiler(profiler)
                 .limits(settings.limits)
                 .sketch_params(settings.params)
                 .refresh_interval(profiling.interval)

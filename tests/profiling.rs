@@ -59,7 +59,9 @@ fn profile_fixture() -> (SessionBuilder, String, Prefix) {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profile/reference.syldb");
     let profiler = Profiler::open_syldb(database, ProfileOptions::default(), 1)
         .expect("pinned reference database must open");
-    let builder = Session::builder("synthetic-sample", profiler)
+    let builder = Session::builder()
+        .sample_name("synthetic-sample")
+        .profiler(profiler)
         .c(fixture.c)
         .k(fixture.k)
         .deduplication(if fixture.no_dedup {

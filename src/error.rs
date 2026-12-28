@@ -84,6 +84,12 @@ pub enum Error {
     /// A panic while holding the sketch lock made its state unsafe to reuse.
     #[error("sketch state is poisoned")]
     SketchPoisoned,
+    /// A session needs a sample label.
+    #[error("call sample_name before starting a session")]
+    MissingSampleName,
+    /// A session needs a loaded reference.
+    #[error("call profiler before starting a session")]
+    MissingProfiler,
     /// Refresh eligibility must be positive and fit the monotonic clock.
     #[error("refresh interval must be positive and representable")]
     InvalidRefreshInterval,
