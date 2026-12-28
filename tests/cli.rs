@@ -26,12 +26,17 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "support/cli_process.rs"]
+mod cli_process;
 #[path = "support/profile_oracle.rs"]
 mod profile_oracle;
 
 #[path = "support/finish_tests.rs"]
 mod finish_tests;
 
+use cli_process::binary;
+#[cfg(unix)]
+use cli_process::signal_binary;
 use profile_oracle::{Fixture, Prefix, assert_wire_profile};
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -66,20 +71,6 @@ fn preserve_failure(outcome: Result<()>, cleanup: Result<()>) -> Result<()> {
         (Err(original), Ok(())) => Err(original),
         (Ok(()), cleanup) => cleanup,
     }
-}
-
-fn binary(directory: &Path, args: &[&str], environment: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_axylph"));
-    command
-        .args(args)
-        .current_dir(directory)
-        .env_clear()
-        .envs(environment.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    command
 }
 
 async fn output(directory: &Path, args: &[&str], environment: &[(&str, &str)]) -> Result<Output> {
@@ -1025,30 +1016,6 @@ async fn profiling_options_require_reference_and_respect_overrides() -> Result<(
         outcome,
         fs::remove_dir_all(&directory).wrap_err("remove profiling option fixtures"),
     )
-}
-
-#[cfg(unix)]
-async fn signal_binary(pid: u32, signal: &str) -> Result<()> {
-    // Explicit Unix dependency; no shell interpolation or additional signal library.
-    let mut command = Command::new("/bin/kill")
-        .args([signal, &pid.to_string()])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let status = match timeout(DEADLINE, command.wait()).await {
-        Ok(status) => status?,
-        Err(error) => {
-            timeout(DEADLINE, command.kill())
-                .await
-                .wrap_err("timed out killing/reaping /bin/kill")??;
-            return Err(error).wrap_err("/bin/kill must complete within five seconds");
-        }
-    };
-    ensure!(status.success(), "signal {signal} to {pid}: {status}");
-    Ok(())
 }
 
 #[cfg(unix)]

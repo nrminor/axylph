@@ -55,6 +55,7 @@
 !/tests/accumulation.rs
 !/tests/profiling.rs
 !/tests/support/
+!/tests/support/cli_process.rs
 !/tests/support/watch_live.rs
 !/tests/support/profile_oracle.rs
 !/tests/support/finish_tests.rs
