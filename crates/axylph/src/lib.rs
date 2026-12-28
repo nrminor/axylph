@@ -10,7 +10,7 @@
 
 mod client;
 mod error;
-mod http;
+mod observation;
 mod protocol;
 mod receiver;
 mod session;
@@ -21,12 +21,12 @@ use serde::{Deserialize, Serialize};
 
 pub use client::Client;
 pub use error::Error;
+pub use observation::{
+    Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId, SessionState,
+};
 pub use protocol::IngestionId;
 pub use receiver::{IngestionStatus, Receiver};
-pub use session::{
-    Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, Server, ServerSettings,
-    Session, SessionBuilder, SessionId, SessionState,
-};
+pub use session::{Server, ServerSettings, Session, SessionBuilder};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use watch::{
     AttemptState, FastqWatcher, FileStamp, UploadAttempt, UploadAttemptId, UploadFailure,

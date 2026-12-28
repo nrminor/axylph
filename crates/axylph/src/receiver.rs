@@ -1,7 +1,5 @@
-use std::{
-    pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
-};
+use core::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::BinaryArray;
 use arrow_flight::{
@@ -20,14 +18,14 @@ use sylph::{
     types::SequencesSketch,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, Semaphore, watch},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
-    Error, IngestionId, Limits, Observation, ProcessedCheckpoint, Progress, SessionId,
-    SessionState, protocol,
+    Error, IngestionId, Limits, Observation, ProcessedCheckpoint, ProfileSnapshot, Progress,
+    SessionId, SessionState, protocol,
 };
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -59,8 +57,7 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'stati
 #[derive(Clone)]
 pub struct Receiver {
     limits: Limits,
-    /// Shared sketch, admission gate, and observation state.
-    pub(crate) ingestion: Arc<Ingestion>,
+    ingestion: Arc<Ingestion>,
 }
 
 /// Coherent ingestion metadata, independent of scientific profile ownership.
@@ -82,9 +79,9 @@ pub struct Ingestion {
     // if the response future is dropped. This lets shutdown drain admitted work.
     work: Arc<AsyncMutex<()>>,
     /// First closure request, retained as the terminal intent.
-    pub(crate) closed: watch::Sender<Option<CloseReason>>,
+    closed: watch::Sender<Option<CloseReason>>,
     /// Latest coherent published state.
-    pub(crate) observations: watch::Sender<Arc<Observation>>,
+    observations: watch::Sender<Arc<Observation>>,
 }
 
 /// The first operation to close read admission determines terminal intent.
@@ -113,6 +110,63 @@ pub struct ProfileCapture {
 }
 
 impl Ingestion {
+    pub(crate) fn new(sketcher: ReadSketcher) -> Self {
+        Self {
+            identity: OnceLock::new(),
+            upload: Arc::new(Semaphore::new(1)),
+            state: Mutex::new(SketchState {
+                sketcher,
+                processed: ProcessedCheckpoint::default(),
+                failure: None,
+            }),
+            work: Arc::new(AsyncMutex::new(())),
+            closed: watch::channel(None).0,
+            observations: watch::channel(Arc::default()).0,
+        }
+    }
+
+    fn status(&self) -> IngestionStatus {
+        let observation = self.observations.borrow();
+        IngestionStatus {
+            processed: observation.processed(),
+            ingestion_error: observation.ingestion_error().cloned(),
+        }
+    }
+
+    pub(crate) fn current(&self) -> Arc<Observation> {
+        Arc::clone(&self.observations.borrow())
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Observation>> {
+        self.observations.subscribe()
+    }
+
+    pub(crate) fn update_observation(&self, update: impl FnOnce(&mut Observation)) {
+        self.observations
+            .send_modify(|observation| update(Arc::make_mut(observation)));
+    }
+
+    pub(crate) fn close_reason(&self) -> Option<CloseReason> {
+        *self.closed.borrow()
+    }
+
+    pub(crate) fn subscribe_close(&self) -> watch::Receiver<Option<CloseReason>> {
+        self.closed.subscribe()
+    }
+
+    fn admit_upload(&self) -> Result<Arc<OwnedSemaphorePermit>, Status> {
+        // Serialize admission with session publication and closure under the observation lock.
+        let current = self.observations.borrow();
+        if current.state() != SessionState::Open {
+            return Err(Status::unavailable("session read admission is closed"));
+        }
+        let permit = Arc::clone(&self.upload)
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("another upload is active"))?;
+        drop(current);
+        Ok(Arc::new(permit))
+    }
+
     fn identity(&self) -> Result<IngestionId, Error> {
         let result = self.identity.get_or_init(|| {
             let mut bytes = [0; 16];
@@ -150,7 +204,7 @@ impl Ingestion {
                 }
                 selected = Some(reason);
                 *closed = selected;
-                Arc::make_mut(observation).state = SessionState::Stopping;
+                Arc::make_mut(observation).begin_stopping();
                 true
             })
         });
@@ -168,7 +222,7 @@ impl Ingestion {
     }
 
     /// The same check under the observation write lock decides publication.
-    pub(crate) fn check_admission(
+    fn check_admission(
         &self,
         view: &Observation,
         expected: Option<SessionId>,
@@ -183,6 +237,34 @@ impl Ingestion {
             return Err(Error::SessionBusy);
         }
         Ok(())
+    }
+
+    // Publishing a new session and retiring one use the same commit point.
+    // Capture and profiling did not block uploads: check both the upload
+    // permit and the exact prefix again before exposing any of the new state.
+    pub(crate) fn publish_session(
+        &self,
+        expected: Option<SessionId>,
+        snapshot: Option<Arc<ProfileSnapshot>>,
+        reference: Option<Arc<str>>,
+    ) -> Result<Arc<Observation>, Error> {
+        let mut result = Err(Error::SessionBusy);
+        self.observations.send_if_modified(|obs| {
+            if let Err(error) = self.check_admission(obs, expected) {
+                result = Err(error);
+                return false;
+            }
+            if snapshot
+                .as_ref()
+                .is_some_and(|s| s.checkpoint() != obs.processed())
+            {
+                return false;
+            }
+            Arc::make_mut(obs).replace_session(snapshot, reference);
+            result = Ok(Arc::clone(obs));
+            true
+        });
+        result
     }
 
     /// Capture input while admission is open. A new session needs a first
@@ -219,9 +301,7 @@ impl Ingestion {
             .map_err(|_| Status::failed_precondition("sketch state is poisoned"))?;
         let result = state.extend(sequences);
         self.observations.send_modify(|observation| {
-            let observation = Arc::make_mut(observation);
-            observation.processed = state.processed;
-            observation.ingestion_error.clone_from(&state.failure);
+            Arc::make_mut(observation).record_ingestion(state.processed, state.failure.as_ref());
         });
         drop(state);
         result
@@ -334,11 +414,7 @@ impl Receiver {
     /// the ingestion lock held. Reading it does not schedule computation.
     #[must_use]
     pub fn ingestion_status(&self) -> IngestionStatus {
-        let observation = self.ingestion.observations.borrow();
-        IngestionStatus {
-            processed: observation.processed,
-            ingestion_error: observation.ingestion_error.clone(),
-        }
+        self.ingestion.status()
     }
 
     /// Permanently close admission across clones and await admitted ingestion work.
@@ -360,25 +436,10 @@ impl Receiver {
     /// from `sketcher` and cannot be changed by clients.
     #[must_use]
     pub fn new(limits: Limits, sketcher: ReadSketcher) -> Self {
-        let upload = Arc::new(Semaphore::new(1));
-        let sketch_state = SketchState {
-            sketcher,
-            processed: ProcessedCheckpoint::default(),
-            failure: None,
-        };
-        let state = Mutex::new(sketch_state);
-        let work = Arc::new(AsyncMutex::new(()));
-        let closed = watch::channel(None).0;
-        let observation = Arc::new(Observation::default());
-        let observations = watch::channel(observation).0;
-        let ingestion = Arc::new(Ingestion {
-            identity: OnceLock::new(),
-            upload,
-            state,
-            work,
-            closed,
-            observations,
-        });
+        Self::from_ingestion(limits, Arc::new(Ingestion::new(sketcher)))
+    }
+
+    pub(crate) const fn from_ingestion(limits: Limits, ingestion: Arc<Ingestion>) -> Self {
         Self { limits, ingestion }
     }
 
@@ -529,19 +590,7 @@ impl FlightService for Receiver {
         &self,
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
-        // Pair admission with check_change under the observation lock. No
-        // database loading or profile calculation runs under that lock.
-        let permit = {
-            let current = self.ingestion.observations.borrow();
-            if current.state() != SessionState::Open {
-                return Err(Status::unavailable("session read admission is closed"));
-            }
-            let permit = Arc::clone(&self.ingestion.upload)
-                .try_acquire_owned()
-                .map_err(|_| Status::resource_exhausted("another upload is active"))?;
-            drop(current);
-            Arc::new(permit)
-        };
+        let permit = self.ingestion.admit_upload()?;
         let ingestion = Arc::clone(&self.ingestion);
         let validation_ingestion = Arc::clone(&ingestion);
         let check_permit = Arc::clone(&permit);
@@ -560,7 +609,7 @@ impl FlightService for Receiver {
         .await
         .map_err(|error| Status::internal(Error::ReceiverTask(error).to_string()))??;
         let ingestion = Arc::clone(&self.ingestion);
-        let mut stopped = ingestion.closed.subscribe();
+        let mut stopped = ingestion.subscribe_close();
         let limits = self.limits;
         let mut input = request.into_inner();
         let validated = async_stream::try_stream! {
@@ -598,7 +647,8 @@ impl FlightService for Receiver {
                 progress = tokio::task::spawn_blocking(move || {
                     let _permit = batch_permit;
                     let _work = work;
-                    let (next, sequences) = progress.record(&batch, limits)?;
+                    let (sequences, bases) = protocol::validate_batch(&batch, limits)?;
+                    let next = progress.advance(batch.num_rows(), bases)?;
                     ingestion.extend(sequences)?;
                     Ok::<_, Status>(next)
                 }).await.map_err(|error| Status::internal(Error::ReceiverTask(error).to_string()))??;

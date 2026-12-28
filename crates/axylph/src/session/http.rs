@@ -1,7 +1,5 @@
-use std::{
-    collections::BTreeMap, fmt::Display, num::NonZeroUsize, path::PathBuf, sync::Arc,
-    time::Duration,
-};
+use core::{fmt::Display, num::NonZeroUsize, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -21,10 +19,10 @@ use sylph::{
 };
 use tokio::{sync::watch, time::Instant};
 
+use super::worker::{Change, Control};
 use crate::{
     Error, Observation, ProcessedCheckpoint, ProfileSnapshot, RefreshFailure, SessionId,
     SessionState,
-    session::{Change, Control},
 };
 
 const NO_STORE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
@@ -34,26 +32,31 @@ struct ErrorBody {
     error: Failure,
 }
 
+struct Sample {
+    name: Arc<str>,
+    control: Arc<Control>,
+}
+
 /// Observation and finish are available without remote session management.
-pub fn router(control: Arc<Control>) -> Router {
+pub(super) fn router(name: Arc<str>, control: Arc<Control>) -> Router {
     Router::new()
         .route("/events", get(subscribe))
         .route("/profile", get(profile))
         .route("/finish", post(finish))
-        .with_state(control)
+        .with_state(Arc::new(Sample { name, control }))
 }
 
-async fn profile(State(control): State<Arc<Control>>) -> Response {
-    Snapshot::new(&control.sample_name, &control.current()).into_response()
+async fn profile(State(sample): State<Arc<Sample>>) -> Response {
+    Snapshot::new(&sample.name, &sample.control.current()).into_response()
 }
 
 async fn finish(
-    State(control): State<Arc<Control>>,
+    State(sample): State<Arc<Sample>>,
     request: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> Response {
     match request {
-        Ok(Json(request)) if request.is_empty() => match control.finish().await {
-            Ok(_) => Snapshot::new(&control.sample_name, &control.current()).into_response(),
+        Ok(Json(request)) if request.is_empty() => match sample.control.finish().await {
+            Ok(_) => Snapshot::new(&sample.name, &sample.control.current()).into_response(),
             Err(error) => failure_response(&error),
         },
         Ok(_) => rejection(
@@ -66,7 +69,7 @@ async fn finish(
 }
 
 struct Sessions {
-    control: Arc<Control>,
+    sample: Sample,
     references: BTreeMap<String, PathBuf>,
     workers: NonZeroUsize,
 }
@@ -84,7 +87,8 @@ struct SessionPath {
 }
 
 /// Opt-in controls. These names are keys, never client-supplied paths.
-pub fn sessions(
+pub(super) fn sessions(
+    name: Arc<str>,
     control: Arc<Control>,
     references: BTreeMap<String, PathBuf>,
     workers: NonZeroUsize,
@@ -95,7 +99,7 @@ pub fn sessions(
         .route("/sessions/{id}", delete(end))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(Arc::new(Sessions {
-            control,
+            sample: Sample { name, control },
             references,
             workers,
         }))
@@ -159,8 +163,8 @@ impl Sessions {
     }
 
     async fn change(&self, change: Change) -> Response {
-        match self.control.change(change).await {
-            Ok(obs) => Snapshot::new(&self.control.sample_name, &obs).into_response(),
+        match self.sample.control.change(change).await {
+            Ok(obs) => Snapshot::new(&self.sample.name, &obs).into_response(),
             Err(error) => failure_response(&error),
         }
     }
@@ -193,8 +197,8 @@ fn failure_response(error: &Error) -> Response {
     Failure::from(error).response(status)
 }
 
-async fn subscribe(State(control): State<Arc<Control>>) -> impl IntoResponse {
-    events(Arc::clone(&control.sample_name), control.subscribe())
+async fn subscribe(State(sample): State<Arc<Sample>>) -> impl IntoResponse {
+    events(Arc::clone(&sample.name), sample.control.subscribe())
 }
 
 fn events(
@@ -556,7 +560,8 @@ enum Estimate {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, pin::pin, sync::Arc, time::Duration};
+    use core::{error::Error, pin::pin, str, time::Duration};
+    use std::sync::Arc;
 
     use axum::{body::BodyDataStream, response::IntoResponse};
     use futures_util::{FutureExt, StreamExt};
@@ -564,11 +569,11 @@ mod tests {
     use tokio::{sync::watch, time};
 
     use super::events;
-    use crate::{Observation, ProcessedCheckpoint, SessionState};
+    use crate::{Observation, ProcessedCheckpoint};
 
     fn progress(reads: u64, bases: u64) -> Arc<Observation> {
         let mut observation = Observation::default();
-        observation.processed = ProcessedCheckpoint { reads, bases };
+        observation.record_ingestion(ProcessedCheckpoint { reads, bases }, None);
         Arc::new(observation)
     }
 
@@ -598,7 +603,7 @@ mod tests {
                 .next()
                 .await
                 .ok_or("SSE body ended before a complete event")??;
-            buffered.push_str(std::str::from_utf8(&bytes)?);
+            buffered.push_str(str::from_utf8(&bytes)?);
         }
         Err("SSE event exceeded the test's 16-frame bound".into())
     }
@@ -618,8 +623,8 @@ mod tests {
                 .expect("initial snapshot must be a complete JSON SSE event");
         assert_eq!(name, "snapshot");
         assert_eq!(
-            initial["status"]["processed"],
-            json!({"reads": "0", "bases": "0"})
+            initial.pointer("/status/processed"),
+            Some(&json!({"reads": "0", "bases": "0"}))
         );
         assert_eq!(
             started.elapsed(),
@@ -637,7 +642,10 @@ mod tests {
                 .expect("first status must arrive within one virtual second")
                 .expect("first status must be a complete JSON SSE event");
         assert_eq!(name, "status");
-        assert_eq!(first["processed"], json!({"reads": "1", "bases": "510"}));
+        assert_eq!(
+            first.get("processed"),
+            Some(&json!({"reads": "1", "bases": "510"}))
+        );
         assert_eq!(started.elapsed(), Duration::from_millis(250));
 
         updates
@@ -667,8 +675,8 @@ mod tests {
             .expect("coalesced status must be a complete JSON SSE event");
         assert_eq!(name, "status");
         assert_eq!(
-            latest["processed"],
-            json!({"reads": "3", "bases": "1530"}),
+            latest.get("processed"),
+            Some(&json!({"reads": "3", "bases": "1530"})),
             "the cadence deadline must emit the newest progress, never stale progress 2"
         );
         assert_eq!(started.elapsed(), Duration::from_millis(500));
@@ -687,7 +695,10 @@ mod tests {
                 .expect("initial snapshot must arrive within one virtual second")
                 .expect("initial snapshot must be a complete JSON SSE event");
         assert_eq!(name, "snapshot");
-        assert_eq!(initial["status"]["state"], "open");
+        assert_eq!(
+            initial.pointer("/status/state").and_then(Value::as_str),
+            Some("open")
+        );
         assert_eq!(started.elapsed(), Duration::ZERO);
 
         updates
@@ -700,7 +711,7 @@ mod tests {
         );
 
         let mut stopping = progress(2, 1020);
-        Arc::make_mut(&mut stopping).state = SessionState::Stopping;
+        Arc::make_mut(&mut stopping).begin_stopping();
         updates
             .send(stopping)
             .expect("SSE receiver must remain subscribed for the stopping transition");
@@ -712,10 +723,13 @@ mod tests {
             )
             .expect("stopping status must be a complete JSON SSE event");
         assert_eq!(name, "status");
-        assert_eq!(status["state"], "stopping");
         assert_eq!(
-            status["processed"],
-            json!({"reads": "2", "bases": "1020"}),
+            status.get("state").and_then(Value::as_str),
+            Some("stopping")
+        );
+        assert_eq!(
+            status.get("processed"),
+            Some(&json!({"reads": "2", "bases": "1020"})),
             "stopping must carry newest counts rather than the pending routine progress"
         );
         assert_eq!(

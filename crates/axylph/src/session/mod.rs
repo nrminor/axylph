@@ -1,196 +1,147 @@
-use std::{sync::Arc, time::Duration};
+//! Public owners compose Flight, HTTP, and the sample worker.
+
+mod http;
+mod worker;
+
+use core::{num::NonZeroUsize, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use futures_util::Stream;
 use sylph::{
-    profile::{Profile, ProfileError, Profiler},
+    profile::Profiler,
     read_sketch::{Deduplication, SketchParams},
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::watch;
 
-use crate::{Error, Limits, Receiver};
+use crate::{Error, Limits, Observation, ProfileSnapshot, Receiver, SessionId, SessionState};
 
-mod server;
-pub use server::{Change, Control, Server, ServerSettings};
+pub use worker::ServerSettings;
+use worker::{Change, Control};
 
-/// Identifies one fixed-reference analysis, not the sample or its uploads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SessionId(u128);
+/// Owner of one long-lived sample and at most one active profiling session.
+/// A handoff does not replace the receiver or reset duplicate history.
+pub struct Server {
+    sample_name: Arc<str>,
+    receiver: Receiver,
+    control: Arc<Control>,
+}
 
-impl SessionId {
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u128::from_str_radix(text, 16).ok().map(Self)
+impl Server {
+    /// Start sample ingestion on the current Tokio runtime.
+    ///
+    /// # Errors
+    /// Rejects invalid settings, an incompatible profiler or a missing runtime.
+    pub fn start(settings: ServerSettings) -> Result<Self, Error> {
+        let sample_name = Arc::from(settings.sample_name.as_str());
+        let (receiver, control) = Control::start(settings)?;
+        Ok(Self {
+            sample_name,
+            receiver,
+            control: Arc::new(control),
+        })
     }
 
-    fn fresh() -> Result<Self, Error> {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).map_err(Error::SessionIdentity)?;
-        Ok(Self(u128::from_be_bytes(bytes)))
+    /// A fixed Flight endpoint for every session on this sample.
+    #[must_use]
+    pub fn receiver(&self) -> Receiver {
+        self.receiver.clone()
+    }
+
+    /// Read the current view without requesting another calculation.
+    #[must_use]
+    pub fn current(&self) -> Arc<Observation> {
+        self.control.current()
+    }
+
+    /// Subscribe to coalesced, complete sample observations.
+    pub fn observe(&self) -> impl Stream<Item = Arc<Observation>> + Send + use<> {
+        observations(self.control.subscribe())
+    }
+
+    /// Serve Flight, observations and explicit finish without enabling remote changes.
+    pub fn router(&self) -> axum::Router {
+        self.receiver().router().merge(http::router(
+            Arc::clone(&self.sample_name),
+            Arc::clone(&self.control),
+        ))
+    }
+
+    /// Opt into remote session management on a trusted listener. Only these
+    /// operator-provided local databases can be selected by HTTP requests.
+    ///
+    /// Between uploads, send `{"reference":"name"}` to `POST /sessions` to start
+    /// or `POST /sessions/{id}/handoff` to switch. Use the current `session.id`
+    /// from `GET /profile`. `DELETE /sessions/{id}` ends profiling, not ingestion.
+    ///
+    /// Allow memory for both databases during a handoff. If the new profile
+    /// fails, the previous session stays active.
+    /// After a disconnect or a conflict (409), check `GET /profile` before retrying:
+    /// an accepted change can complete without the client.
+    pub fn router_with_references(
+        &self,
+        references: BTreeMap<String, PathBuf>,
+        workers: NonZeroUsize,
+    ) -> axum::Router {
+        self.router().merge(http::sessions(
+            Arc::clone(&self.sample_name),
+            Arc::clone(&self.control),
+            references,
+            workers,
+        ))
+    }
+
+    /// Begin profiling an idle sample and publish the first result.
+    ///
+    /// # Errors
+    /// Rejects an existing session, closed sample, concurrent upload/change,
+    /// or an incompatible or unsuccessful calculation.
+    pub async fn start_session(&self, profiler: Profiler) -> Result<SessionId, Error> {
+        self.control.profile(None, profiler).await
+    }
+
+    /// Explicitly retire `from` and start a distinct session on the same evidence.
+    /// Only committed handoffs change the active session. Dropping the caller
+    /// after admission does not cancel that operation.
+    ///
+    /// # Errors
+    /// Rejects a stale identity, closed sample, concurrent upload/change,
+    /// or a failed new analysis. The previous session is not modified on failure.
+    /// Uploads are not blocked by the calculation. If the evidence has moved
+    /// on at publication, the caller gets [`Error::SessionBusy`] instead.
+    pub async fn handoff(&self, from: SessionId, profiler: Profiler) -> Result<SessionId, Error> {
+        self.control.profile(Some(from), profiler).await
+    }
+
+    /// Retire this session between uploads, without closing the sample.
+    ///
+    /// # Errors
+    /// Rejects a stale identity, a closed sample or a concurrent upload/change.
+    pub async fn end_session(&self, id: SessionId) -> Result<(), Error> {
+        self.control.change(Change::End(id)).await?;
+        Ok(())
+    }
+
+    /// Finish the current session and permanently close the sample to changes.
+    ///
+    /// # Errors
+    /// Without a session this fails without closing. Once accepted the result
+    /// (including a calculation failure) is retained for repeated calls.
+    pub async fn finish(&self) -> Result<Arc<ProfileSnapshot>, Arc<Error>> {
+        self.control.finish().await
+    }
+
+    /// Close admission without initiating finish and wait for admitted work.
+    ///
+    /// # Errors
+    /// Reports worker failures.
+    pub async fn shutdown(&self) -> Result<(), Arc<Error>> {
+        self.control.shutdown().await
     }
 }
 
-impl std::fmt::Display for SessionId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:032x}", self.0)
-    }
-}
-
-/// Server-authoritative totals for a completely processed read prefix.
-/// Counts include duplicates and reads contributing no markers.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ProcessedCheckpoint {
-    /// Fully processed reads, including duplicates and reads without markers.
-    pub(crate) reads: u64,
-    /// Sequence bases in the fully processed prefix.
-    pub(crate) bases: u64,
-}
-
-impl ProcessedCheckpoint {
-    /// Number of completely processed reads.
-    #[must_use]
-    pub const fn reads(self) -> u64 {
-        self.reads
-    }
-
-    /// Number of bases in those complete reads.
-    #[must_use]
-    pub const fn bases(self) -> u64 {
-        self.bases
-    }
-}
-
-/// A successful cumulative calculation and the evidence it covers.
-#[derive(Debug)]
-pub struct ProfileSnapshot {
-    session_id: SessionId,
-    checkpoint: ProcessedCheckpoint,
-    profile: Profile,
-}
-
-impl ProfileSnapshot {
-    /// The session whose fixed profiler produced these rows.
-    #[must_use]
-    pub const fn session_id(&self) -> SessionId {
-        self.session_id
-    }
-
-    /// Processed evidence captured with the calculation's scientific input.
-    #[must_use]
-    pub const fn checkpoint(&self) -> ProcessedCheckpoint {
-        self.checkpoint
-    }
-
-    /// Sylph's scientific results, without cloning their rows.
-    #[must_use]
-    pub const fn profile(&self) -> &Profile {
-        &self.profile
-    }
-}
-
-/// A failed periodic calculation, not a successful empty result.
-#[derive(Debug)]
-pub struct RefreshFailure {
-    checkpoint: ProcessedCheckpoint,
-    error: ProfileError,
-}
-
-impl RefreshFailure {
-    /// Evidence supplied to the failed calculation.
-    #[must_use]
-    pub const fn checkpoint(&self) -> ProcessedCheckpoint {
-        self.checkpoint
-    }
-
-    /// The scientific failure. Older successful results remain available.
-    #[must_use]
-    pub const fn error(&self) -> &ProfileError {
-        &self.error
-    }
-}
-
-/// Worker lifecycle. Finality is reported separately by [`Observation::finish_outcome`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum SessionState {
-    /// Read admission is open; an ingestion error may independently block reads.
-    #[default]
-    Open,
-    /// Admission is closed; already admitted work is draining.
-    Stopping,
-    /// Admitted work has stopped. A recorded successful finish establishes finality.
-    Stopped,
-}
-
-/// Immutable current session state, cheaply shared with observers.
-/// Current progress can be ahead of the latest successful profile's checkpoint.
-#[derive(Clone, Debug, Default)]
-pub struct Observation {
-    session_id: Option<SessionId>,
-    reference: Option<Arc<str>>,
-    /// Latest fully processed prefix.
-    pub(crate) processed: ProcessedCheckpoint,
-    /// Most recent successful calculation, possibly behind `processed`.
-    pub(crate) snapshot: Option<Arc<ProfileSnapshot>>,
-    /// Worker and admission lifecycle.
-    pub(crate) state: SessionState,
-    /// Persistent ingestion or worker failure, if recorded.
-    pub(crate) ingestion_error: Option<Arc<Error>>,
-    /// Most recent refresh failure since the last successful calculation.
-    pub(crate) refresh_error: Option<Arc<RefreshFailure>>,
-    finish_outcome: Option<Result<Arc<ProfileSnapshot>, Arc<Error>>>,
-}
-
-impl Observation {
-    /// Active (or finally retained) session. None means accumulation only.
-    #[must_use]
-    pub const fn session_id(&self) -> Option<SessionId> {
-        self.session_id
-    }
-
-    /// Operator-configured name, if this session was started from a named database.
-    #[must_use]
-    pub fn reference(&self) -> Option<&str> {
-        self.reference.as_deref()
-    }
-
-    /// Current server-authoritative processed totals, not receipt totals.
-    #[must_use]
-    pub const fn processed(&self) -> ProcessedCheckpoint {
-        self.processed
-    }
-
-    /// Latest successful profile, if any. Sharing it does not copy scientific rows.
-    #[must_use]
-    pub const fn snapshot(&self) -> Option<&Arc<ProfileSnapshot>> {
-        self.snapshot.as_ref()
-    }
-
-    /// Whether admission is open, draining, or stopped.
-    #[must_use]
-    pub const fn state(&self) -> SessionState {
-        self.state
-    }
-
-    /// A failure that stopped scientific ingestion or the session worker.
-    #[must_use]
-    pub const fn ingestion_error(&self) -> Option<&Arc<Error>> {
-        self.ingestion_error.as_ref()
-    }
-
-    /// Latest failed refresh, cleared by a later successful calculation.
-    #[must_use]
-    pub const fn refresh_error(&self) -> Option<&Arc<RefreshFailure>> {
-        self.refresh_error.as_ref()
-    }
-
-    /// Completed finish result, retained after shutdown. `None` means no completed
-    /// finish, not a successful empty profile. Only `Some(Ok(...))` establishes finality.
-    /// An ingestion error remains independently visible, even for a final profile.
-    #[must_use]
-    pub const fn finish_outcome(&self) -> Option<&Result<Arc<ProfileSnapshot>, Arc<Error>>> {
-        self.finish_outcome.as_ref()
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.control.request_shutdown();
     }
 }
 
@@ -232,29 +183,6 @@ impl Session {
     /// Supply a sample name and a profiler before starting.
     pub fn builder() -> SessionBuilder {
         SessionBuilder::default()
-    }
-
-    /// Start periodic profiling with fully explicit settings on the caller's Tokio runtime.
-    /// No reads are admitted until all configuration and compatibility checks pass.
-    /// The runtime must have its time driver enabled.
-    ///
-    /// # Errors
-    /// Rejects invalid/incompatible sketch settings, an invalid interval, or no runtime.
-    pub fn start(
-        limits: Limits,
-        sample_name: impl Into<String>,
-        sketch_params: SketchParams,
-        profiler: Profiler,
-        refresh_interval: Duration,
-    ) -> Result<Self, Error> {
-        let server = Server::start(ServerSettings {
-            limits,
-            sample_name: sample_name.into(),
-            sketch_params,
-            refresh_interval,
-            profiler: Some(profiler),
-        })?;
-        Ok(Self { server })
     }
 
     /// Obtain a Flight adapter sharing this session's accumulator and admission gate.
@@ -303,20 +231,6 @@ impl Session {
     /// Returns a shared task/state failure if the worker could not complete normally.
     pub async fn shutdown(&self) -> Result<(), Arc<Error>> {
         self.server.shutdown().await
-    }
-}
-
-/// Yield the current observation followed by coalesced updates through shutdown.
-pub fn observations(
-    mut updates: watch::Receiver<Arc<Observation>>,
-) -> impl Stream<Item = Arc<Observation>> + Send {
-    async_stream::stream! {
-        loop {
-            let observation = Arc::clone(&updates.borrow_and_update());
-            let stopped = observation.state == SessionState::Stopped;
-            yield observation;
-            if stopped || updates.changed().await.is_err() { break; }
-        }
     }
 }
 
@@ -389,103 +303,31 @@ impl SessionBuilder {
     /// Validate the final configuration and start a fresh session.
     ///
     /// # Errors
-    /// Rejects a missing name or profiler, and reports errors from [`Session::start`].
+    /// Rejects a missing name or profiler, invalid or incompatible sketch
+    /// settings, an invalid interval, or a missing Tokio runtime. The runtime
+    /// must have its time driver enabled.
     pub fn start(self) -> Result<Session, Error> {
-        Session::start(
-            self.limits,
-            self.sample_name.ok_or(Error::MissingSampleName)?,
-            self.sketch_params,
-            self.profiler.ok_or(Error::MissingProfiler)?,
-            self.refresh_interval,
-        )
+        let server = Server::start(ServerSettings {
+            limits: self.limits,
+            sample_name: self.sample_name.ok_or(Error::MissingSampleName)?,
+            sketch_params: self.sketch_params,
+            profiler: Some(self.profiler.ok_or(Error::MissingProfiler)?),
+            refresh_interval: self.refresh_interval,
+        })?;
+        Ok(Session { server })
     }
 }
 
-struct RefreshCadence {
-    interval: Duration,
-    eligible_at: Instant,
-}
-
-impl RefreshCadence {
-    fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            eligible_at: Instant::now(),
+/// Yield the current observation followed by coalesced updates through shutdown.
+fn observations(
+    mut updates: watch::Receiver<Arc<Observation>>,
+) -> impl Stream<Item = Arc<Observation>> + Send {
+    async_stream::stream! {
+        loop {
+            let observation = Arc::clone(&updates.borrow_and_update());
+            let stopped = observation.state() == SessionState::Stopped;
+            yield observation;
+            if stopped || updates.changed().await.is_err() { break; }
         }
-    }
-
-    async fn wait(&self) {
-        tokio::time::sleep_until(self.eligible_at).await;
-    }
-
-    fn after_attempt(&mut self, started: Option<Instant>) -> Result<(), Error> {
-        // No-input checks still need a future wake-up, not a busy loop. Actual
-        // attempts use capture start on success and failure, never completion.
-        let anchor = started.unwrap_or_else(Instant::now);
-        self.eligible_at = anchor
-            .checked_add(self.interval)
-            .ok_or(Error::InvalidRefreshInterval)?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use futures_util::FutureExt;
-    use tokio::time::{Instant, advance};
-
-    use super::RefreshCadence;
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn periodic_capture_waits_from_actual_start_without_post_work_cooldown() {
-        let origin = Instant::now();
-        let mut cadence = RefreshCadence::new(Duration::from_millis(1000));
-        assert_eq!(cadence.wait().now_or_never(), Some(()));
-        let first_start = Instant::now();
-
-        // Work longer than the interval must not introduce a completion-based cooldown.
-        advance(Duration::from_millis(1500)).await;
-        cadence
-            .after_attempt(Some(first_start))
-            .expect("first deadline must fit the clock; inspect capture time and interval");
-        assert_eq!(cadence.wait().now_or_never(), Some(()));
-        let second_start = Instant::now();
-        assert_eq!(
-            second_start.duration_since(origin),
-            Duration::from_millis(1500)
-        );
-
-        advance(Duration::from_millis(100)).await;
-        cadence
-            .after_attempt(Some(second_start))
-            .expect("second deadline must fit the clock; inspect capture time and interval");
-        {
-            let wait = cadence.wait();
-            tokio::pin!(wait);
-            assert_eq!(wait.as_mut().now_or_never(), None);
-            advance(Duration::from_millis(400)).await;
-            // The old interval grid would incorrectly permit another capture at 2000ms.
-            assert_eq!(wait.as_mut().now_or_never(), None);
-            advance(Duration::from_millis(499)).await;
-            assert_eq!(wait.as_mut().now_or_never(), None);
-            advance(Duration::from_millis(1)).await;
-            // Eligibility is 2500ms, not the completion-based deadline of 2600ms.
-            assert_eq!(wait.as_mut().now_or_never(), Some(()));
-        }
-        assert_eq!(origin.elapsed(), Duration::from_millis(2500));
-
-        cadence
-            .after_attempt(None)
-            .expect("an idle check must schedule another poll rather than busy-spin");
-        let wait = cadence.wait();
-        tokio::pin!(wait);
-        assert_eq!(wait.as_mut().now_or_never(), None);
-        advance(Duration::from_millis(999)).await;
-        assert_eq!(wait.as_mut().now_or_never(), None);
-        advance(Duration::from_millis(1)).await;
-        assert_eq!(wait.as_mut().now_or_never(), Some(()));
-        assert_eq!(origin.elapsed(), Duration::from_millis(3500));
     }
 }
