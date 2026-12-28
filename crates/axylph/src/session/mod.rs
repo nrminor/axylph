@@ -49,7 +49,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Start sample ingestion on the current Tokio runtime.
+    /// Start sample ingestion on the current Tokio runtime with time enabled.
+    /// A failed worker closes admission and publishes its cause in the stopped
+    /// observation even when nobody is waiting for shutdown.
     ///
     /// ```no_run
     /// # use axylph::{Error, ServerSettings};

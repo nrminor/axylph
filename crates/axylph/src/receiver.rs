@@ -91,6 +91,8 @@ pub enum CloseReason {
     Finish,
     /// Drain without requesting a terminal profile.
     Shutdown,
+    /// The worker exited before either terminal operation was requested.
+    WorkerFailed,
 }
 
 struct SketchState {

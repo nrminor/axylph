@@ -16,7 +16,7 @@ use sylph::{
     read_sketch::SketchParams,
     types::GenomeSketch,
 };
-use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+use tokio::{net::TcpListener, runtime::Builder, task::JoinHandle, time::timeout};
 
 fn load(name: &str) -> Result<Profiler> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -60,6 +60,77 @@ fn server() -> Result<Server> {
         refresh_interval: Duration::from_secs(60),
         profiler: None,
     })?)
+}
+
+#[test]
+fn a_lost_change_reply_reports_worker_cancellation() -> Result<()> {
+    let worker = Builder::new_current_thread().enable_time().build()?;
+    let server = {
+        let _runtime = worker.enter();
+        server()?
+    };
+    let mut change = Box::pin(server.start_session(load("reference.syldb")?));
+    ensure!(change.as_mut().now_or_never().is_none());
+    // The request is queued but this runtime has never polled its worker.
+    drop(worker);
+
+    let observer = Builder::new_current_thread().enable_time().build()?;
+    let result = observer.block_on(async { timeout(Duration::from_secs(3), change).await })?;
+    ensure!(matches!(result, Err(Error::SessionTask(cause)) if cause.is_cancelled()));
+    ensure!(server.current().state() == SessionState::Stopped);
+    drop(server);
+    Ok(())
+}
+
+#[test]
+fn a_failed_worker_stops_admission_and_publishes_its_cause_without_a_waiter() -> Result<()> {
+    // A runtime without a time driver fails on the first periodic wait.
+    let worker = Builder::new_multi_thread().worker_threads(1).build()?;
+    let server = {
+        let _runtime = worker.enter();
+        Server::start(ServerSettings {
+            sample_name: "test".into(),
+            sketch_params: SketchParams {
+                c: 20,
+                ..SketchParams::default()
+            },
+            limits: Limits::default(),
+            refresh_interval: Duration::from_secs(1),
+            profiler: Some(load("reference.syldb")?),
+        })?
+    };
+
+    // Bound the observation wait independently of the failed runtime.
+    let observer = Builder::new_current_thread().enable_time().build()?;
+    observer.block_on(async {
+        let id = server.current().session_id().ok_or(Error::NoSession)?;
+        let receiver = server.receiver();
+        let stopped = server
+            .observe()
+            .any(|view| future::ready(view.state() == SessionState::Stopped));
+        ensure!(timeout(Duration::from_secs(3), stopped).await?);
+
+        let stopped = server.current();
+        ensure!(stopped.finish_outcome().is_none());
+        let failure = stopped
+            .ingestion_error()
+            .ok_or_else(|| eyre!("missing worker failure"))?;
+        let Error::SessionTask(cause) = failure.as_ref() else {
+            bail!("expected a failed worker, got {failure}");
+        };
+        ensure!(cause.is_panic());
+        let status = receiver.ingestion_status();
+        ensure!(
+            status
+                .ingestion_error
+                .is_some_and(|error| Arc::ptr_eq(&error, failure))
+        );
+        let change = server.end_session(id).await;
+        ensure!(matches!(change, Err(Error::SessionTask(error)) if Arc::ptr_eq(cause, &error)));
+        ensure!(matches!(server.finish().await, Err(error) if Arc::ptr_eq(&error, failure)));
+        ensure!(matches!(server.shutdown().await, Err(error) if Arc::ptr_eq(&error, failure)));
+        Ok(())
+    })
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::{path::PathBuf, sync::Arc};
 
 use futures_util::{
-    FutureExt, TryFutureExt,
+    FutureExt,
     future::{BoxFuture, Shared},
 };
 use sylph::{
@@ -14,6 +14,7 @@ use sylph::{
 use tokio::{
     runtime::Handle,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    task::JoinHandle,
     time::Instant,
 };
 
@@ -126,7 +127,7 @@ impl Control {
 
     pub(super) async fn finish(&self) -> Result<Arc<ProfileSnapshot>, Arc<Error>> {
         match self.ingestion.close(CloseReason::Finish) {
-            Some(CloseReason::Finish) => {},
+            Some(CloseReason::Finish | CloseReason::WorkerFailed) => {},
             Some(CloseReason::Shutdown) => return Err(Arc::new(Error::SessionClosed)),
             None => return Err(Arc::new(Error::NoSession)),
         }
@@ -149,6 +150,26 @@ impl Control {
     }
 
     pub(super) async fn change(&self, change: Change) -> Result<Arc<Observation>, Error> {
+        let result = self.request(change).await;
+        if !matches!(result, Err(Error::SessionClosed)) {
+            return result;
+        }
+
+        // Losing the reply or inbox can precede publication of a task failure.
+        // Don't wait for a deliberate shutdown to drain an unrelated upload.
+        let failure = match self.ingestion.close_reason() {
+            None | Some(CloseReason::WorkerFailed) => self.worker.clone().await.err(),
+            Some(CloseReason::Finish | CloseReason::Shutdown) => {
+                self.current().ingestion_error().cloned()
+            },
+        };
+        match failure.as_deref() {
+            Some(Error::SessionTask(cause)) => Err(Error::SessionTask(Arc::clone(cause))),
+            _ => result,
+        }
+    }
+
+    async fn request(&self, change: Change) -> Result<Arc<Observation>, Error> {
         let permit = Arc::clone(&self.slot)
             .try_acquire_owned()
             .map_err(|_| Error::SessionBusy)?;
@@ -161,7 +182,10 @@ impl Control {
                 reply,
                 permit,
             })
-            .map_err(|_| Error::SessionClosed)?;
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => Error::SessionBusy,
+                mpsc::error::TrySendError::Closed(_) => Error::SessionClosed,
+            })?;
         done.await.map_err(|_| Error::SessionClosed)?
     }
 }
@@ -222,12 +246,13 @@ impl Worker {
         let (changes, incoming) = mpsc::channel(1);
         let slot = Arc::new(Semaphore::new(1));
 
-        let worker = runtime
-            .spawn(self.run(incoming))
-            .map_err(|error| Arc::new(Error::SessionTask(error)))
-            .map(Result::flatten)
+        // Publication must outlive a panic in the worker and must not depend
+        // on a caller awaiting shutdown. Waiters can also drive the same join.
+        let task = runtime.spawn(self.drive(incoming));
+        let worker = Self::supervise(Arc::clone(&ingestion), task)
             .boxed()
             .shared();
+        runtime.spawn(worker.clone());
 
         Ok(Control {
             ingestion,
@@ -237,12 +262,18 @@ impl Worker {
         })
     }
 
-    async fn run(self, incoming: mpsc::Receiver<Request>) -> Result<(), Arc<Error>> {
-        let ingestion = Arc::clone(&self.ingestion);
-        let result = self.drive(incoming).await.map_err(Arc::new);
+    async fn supervise(
+        ingestion: Arc<Ingestion>,
+        task: JoinHandle<Result<Option<Arc<ProfileSnapshot>>, Error>>,
+    ) -> Result<(), Arc<Error>> {
+        let result = task
+            .await
+            .map_err(Error::session_task)
+            .flatten()
+            .map_err(Arc::new);
 
         if result.is_err() {
-            ingestion.close(CloseReason::Shutdown);
+            ingestion.close(CloseReason::WorkerFailed);
             ingestion.drain().await;
         }
 
@@ -289,7 +320,7 @@ impl Worker {
                 Ok::<_, Error>(self)
             })
             .await
-            .map_err(Error::SessionTask)??;
+            .map_err(Error::session_task)??;
         }
         drop(incoming);
         self.ingestion.drain().await;
@@ -304,7 +335,7 @@ impl Worker {
             Ok(None)
         })
         .await
-        .map_err(Error::SessionTask)?
+        .map_err(Error::session_task)?
     }
 
     fn apply(&mut self, change: Change) -> Result<Arc<Observation>, Error> {

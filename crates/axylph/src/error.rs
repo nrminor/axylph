@@ -1,4 +1,4 @@
-use std::io;
+use std::{io, sync::Arc};
 
 use arrow_flight::error::FlightError;
 use arrow_schema::ArrowError;
@@ -120,6 +120,20 @@ pub enum Error {
     #[error(transparent)]
     Profile(#[from] ProfileError),
     /// A session worker panicked or was cancelled.
+    ///
+    /// ```
+    /// # fn diagnose(error: &axylph::Error) {
+    /// if let axylph::Error::SessionTask(cause) = error {
+    ///     eprintln!("worker {} cancelled: {}", cause.id(), cause.is_cancelled());
+    /// }
+    /// # }
+    /// ```
     #[error("session task failed: {0}")]
-    SessionTask(#[source] JoinError),
+    SessionTask(#[source] Arc<JoinError>),
+}
+
+impl Error {
+    pub(crate) fn session_task(cause: JoinError) -> Self {
+        Self::SessionTask(Arc::new(cause))
+    }
 }
